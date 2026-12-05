@@ -1,7 +1,7 @@
 use esp_idf_svc::sys::{
     esp, esp_pm_config_t, esp_pm_configure, esp_sleep_enable_gpio_wakeup,
-    gpio_int_type_t_GPIO_INTR_HIGH_LEVEL, gpio_int_type_t_GPIO_INTR_LOW_LEVEL, gpio_wakeup_enable,
-    EspError,
+    gpio_int_type_t_GPIO_INTR_HIGH_LEVEL, gpio_int_type_t_GPIO_INTR_LOW_LEVEL, gpio_wakeup_disable,
+    gpio_wakeup_enable, EspError,
 };
 
 const CPU_MIN_MHZ: i32 = 40;
@@ -18,7 +18,12 @@ pub fn configure() -> Result<(), EspError> {
     Ok(())
 }
 
-pub fn enable_gpio_wakeup(pin: u8, high: bool) -> Result<(), EspError> {
+pub fn configure_gpio_wakeup() -> Result<(), EspError> {
+    esp!(unsafe { esp_sleep_enable_gpio_wakeup() })
+}
+
+pub fn arm_gpio_wakeup(pin: u8, high: bool) -> Result<(), EspError> {
+    // ESP-IDF v5.5.3's gpio_wakeup_enable also overwrites the pin's int_type.
     esp!(unsafe {
         gpio_wakeup_enable(
             pin as _,
@@ -28,6 +33,9 @@ pub fn enable_gpio_wakeup(pin: u8, high: bool) -> Result<(), EspError> {
                 gpio_int_type_t_GPIO_INTR_LOW_LEVEL
             },
         )
-    })?;
-    esp!(unsafe { esp_sleep_enable_gpio_wakeup() })
+    })
+}
+
+pub fn disarm_gpio_wakeup(pin: u8) -> Result<(), EspError> {
+    esp!(unsafe { gpio_wakeup_disable(pin as _) })
 }

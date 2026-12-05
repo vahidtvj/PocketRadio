@@ -88,6 +88,33 @@ step grid. While `SSB_ENABLED` is false, bands 18-26 effectively default to AM.
 Each band remembers frequency, step, and mode. Band memory, last band, and volume
 are persisted through NVS with a 10-second debounce.
 
+## Inputs
+
+The main task owns all input handling. Headphone detection produces `Headphones(bool)`;
+MW_SW produces `Switch { id: MwSw, active }`; the encoder produces summed
+`Encoder(i32)` steps; SW2, SW3, and ENCODER_SW produce `Press`, `Release`, `Short`,
+and `Long` button events. Startup levels are adopted without events. Dispatch is
+centralized in `src/main.rs`: headphones select the audio output and notify the radio,
+encoder steps adjust volume, and SW2 Short currently toggles BLE. Other events are
+debug-logged for the future menu/display consumer.
+
+Buttons require 20 consecutive identical 1 ms samples, MW_SW 40, and headphone
+detection 60. A 700 ms hold emits one `Long`; release then emits `Release` without
+`Short`. The encoder retains half-step decoding, its 3 ms detent debounce, and the
+existing acceleration table. Sampling stops after 10 ms without an encoder edge.
+
+Idle inputs have no timer or polling. Each pin is armed for the level opposite its
+current reading, with one shared ISR that only disables that pin and notifies the
+main task. The task samples at 1 ms only until debouncers and the encoder settle,
+then rearms from fresh levels. A held button sleeps with release wake armed and a
+notification timeout for its long-press deadline. GPIO light-sleep wake is enabled
+once during initialization; no additional threads or PM locks are used.
+
+GPIO2 and GPIO9 use their external pull-ups and floating input mode; the other
+inputs use internal pull-ups. High-value external pull-ups with floating input mode
+are preferred for contacts held low long-term, since a closed contact otherwise
+causes continuous pull-up leakage.
+
 ## Low-power operation
 
 The firmware uses BLE modem sleep and FreeRTOS tickless idle for automatic light
@@ -102,8 +129,9 @@ thread blocks when idle and runs its 1 Hz status update only while the radio is
 powered and a client is subscribed to `status`. Powering off mutes the mock chip,
 cancels seek, clears status, and stops status updates without changing the saved
 band, frequency, step, mode, volume, mute, or receiver configuration. Powering on
-restores that state. Release builds reduce application logging to warnings and
-errors after initialization.
+restores that state. `AUDIO_SEL` is GPIO-held across sleep and is unheld only long
+enough to change the headphone/speaker selection. Release builds reduce application
+logging to warnings and errors after initialization.
 
 The default `sdkconfig.defaults` enables `CONFIG_PM_ENABLE`,
 `CONFIG_FREERTOS_USE_TICKLESS_IDLE`, `CONFIG_BT_CTRL_MODEM_SLEEP`,
@@ -137,11 +165,10 @@ is selected but not detected, it logs a warning because ESP-IDF falls back to th
 main XTAL.
 
 GPIO light-sleep wake-up is available on any ESP32-C3 GPIO (GPIO0-21), subject to
-each pin's other hardware restrictions. `power::enable_gpio_wakeup` is the helper
-for future inputs. The existing headphone, MW switch, BOOT button, and encoder
-inputs use GPIO wake-up; no additional pins are assigned. GPIO0-5 are the RTC-capable
-pins, but RTC-only deep-sleep wake-up is intentionally not used. No application PM
-locks are held while idle; ESP-IDF peripheral drivers manage transaction locks.
+each pin's other hardware restrictions. `power` provides shared arm/disarm helpers
+for the input table. GPIO0-5 are the RTC-capable pins, but RTC-only deep-sleep
+wake-up is intentionally not used. No application PM locks are held while idle;
+ESP-IDF peripheral drivers manage transaction locks.
 
 To measure current, use a battery or power-only USB supply, not PC USB: an attached
 USB host deliberately prevents light sleep. First disconnect or switch off the
@@ -152,10 +179,15 @@ about **2.3 mA with the main XTAL** and **140 uA with an external 32 kHz crystal
 with no radio-chip load. Advertising, an active central, notifications, seek, GPIO
 activity, and NVS writes increase the average. Compare main XTAL versus 32 kHz, BLE
 disconnected versus connected, and radio on versus off; the radio chip's own supply
-current must be measured separately. In particular, record connected-idle current
-before the 5-second transition and after the central applies relaxed parameters,
-connected-active current while tuning, and the latency of the first command after
-idle. Parameter requests are advisory, so verify the logged interval in each case.
+current must be measured separately. The current-measurement checklist is:
+
+- Connected-idle current before the 5-second transition and after the central
+  applies relaxed parameters, plus connected-active current while tuning.
+- Idle current with all inputs armed.
+- Current while each button and MW_SW is held low, including pull-up leakage.
+- Wake-to-event latency for buttons, switches, headphone detection, and encoder.
+- Latency of the first BLE command after idle. Parameter requests are advisory, so
+  verify the logged interval in each case.
 
 If USB becomes unavailable during development, hold GPIO9/BOOT, reset the board,
 and flash while BOOT is held. Release BOOT and reset again to run the new firmware.

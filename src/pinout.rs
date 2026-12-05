@@ -16,6 +16,49 @@ pub const ENCODER_PINB: u8 = 21; // IO21/TXD0
 pub const ENCODER_SW: u8 = 5; // IO5
 pub const SW2: u8 = 9; // IO9
 pub const SW3: u8 = 2; // IO2
-pub const RADIO_INT: u8 = 1; // IO1
+pub const RADIO_INT: u8 = 1; // IO1, reserved for a future input-table entry
 pub const RADIO_RST: u8 = 10; // IO10
 pub const RADIO_RST_ACTIVE_LEVEL: u8 = 0;
+
+#[derive(Clone, Copy)]
+pub enum InputPull {
+    Up,
+    Floating,
+}
+
+pub struct InputConfig {
+    pub pin: u8,
+    pub pull: InputPull,
+}
+
+// Prefer high-value external pull-ups and Floating for inputs held low long-term to avoid pull-up leakage.
+pub const INPUT_PINS: [InputConfig; 7] = [
+    InputConfig {
+        pin: HEADPHONE_DETECT,
+        pull: InputPull::Up,
+    },
+    InputConfig {
+        pin: MW_SW,
+        pull: InputPull::Up,
+    },
+    InputConfig {
+        pin: ENCODER_SW,
+        pull: InputPull::Up,
+    },
+    InputConfig {
+        pin: SW2,
+        pull: InputPull::Floating,
+    },
+    InputConfig {
+        pin: SW3,
+        pull: InputPull::Floating,
+    },
+    InputConfig {
+        pin: ENCODER_PINA,
+        pull: InputPull::Up,
+    },
+    InputConfig {
+        pin: ENCODER_PINB,
+        pull: InputPull::Up,
+    },
+];
