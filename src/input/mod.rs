@@ -127,6 +127,23 @@ impl InputState {
     pub const fn mw_active(&self) -> bool {
         self.mw_sw.stable()
     }
+
+    pub fn arm_high(&self, pin: u8, raw_high: bool) -> bool {
+        let stable_active = match pin {
+            SW2 => self.buttons[0].pressed(),
+            SW3 => self.buttons[1].pressed(),
+            ENCODER_SW => self.buttons[2].pressed(),
+            MW_SW => self.mw_sw.stable(),
+            HEADPHONE_DETECT => self.headphones.stable(),
+            _ => return !raw_high,
+        };
+        let active_level = match pin {
+            MW_SW => MW_SW_ACTIVE_LEVEL,
+            HEADPHONE_DETECT => HEADPHONE_DETECT_ACTIVE_LEVEL,
+            _ => 0,
+        };
+        stable_active != (active_level != 0)
+    }
 }
 
 const fn level(levels: u32, pin: u8) -> bool {
@@ -245,7 +262,8 @@ mod device {
 
         fn arm(&mut self) -> Result<(), EspError> {
             for config in INPUT_PINS {
-                let high = unsafe { gpio_get_level(config.pin as _) } == 0;
+                let raw_high = unsafe { gpio_get_level(config.pin as _) } != 0;
+                let high = self.state.arm_high(config.pin, raw_high);
                 // This also sets int_type to the same level in ESP-IDF v5.5.3.
                 power::arm_gpio_wakeup(config.pin, high)?;
                 esp!(unsafe { gpio_intr_enable(config.pin as _) })?;
@@ -313,8 +331,10 @@ pub use device::Device;
 mod tests {
     use std::time::Duration;
 
-    use super::{button::LONG_PRESS_US, ButtonId, ButtonKind, InputEvent, InputState, Schedule};
-    use crate::pinout::{ENCODER_SW, SW2};
+    use super::{
+        button::LONG_PRESS_US, level, ButtonId, ButtonKind, InputEvent, InputState, Schedule,
+    };
+    use crate::pinout::{ENCODER_PINA, ENCODER_SW, SW2};
 
     const RELEASED: u32 = u32::MAX;
 
@@ -376,6 +396,25 @@ mod tests {
         assert!(!events.contains(&InputEvent::Button {
             id: ButtonId::EncoderSw,
             kind: ButtonKind::Short,
+        }));
+    }
+
+    #[test]
+    fn change_between_update_and_arm_produces_an_event() {
+        let mut state = InputState::new(RELEASED, 0);
+        assert!(state.update(RELEASED, 0).is_empty());
+        assert!(!state.arm_high(ENCODER_PINA, true));
+        assert!(state.arm_high(ENCODER_PINA, false));
+        let wake_high = state.arm_high(SW2, true);
+
+        let levels = pressed(SW2);
+        assert_eq!(level(levels, SW2), wake_high);
+        let _ = state.update(levels, 1_000);
+        advance(&mut state, levels, 1_000, 18);
+        let events = state.update(levels, 20_000);
+        assert!(events.contains(&InputEvent::Button {
+            id: ButtonId::Sw2,
+            kind: ButtonKind::Press,
         }));
     }
 

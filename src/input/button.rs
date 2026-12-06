@@ -68,7 +68,7 @@ impl Button {
         self.debounce.is_settled()
     }
 
-    const fn pressed(&self) -> bool {
+    pub const fn pressed(&self) -> bool {
         self.debounce.stable()
     }
 }

@@ -8,13 +8,21 @@ const CPU_MIN_MHZ: i32 = 40;
 const CPU_MAX_MHZ: i32 = 160;
 
 pub fn configure() -> Result<(), EspError> {
+    let light_sleep_enable = !cfg!(feature = "no-light-sleep");
     let config = esp_pm_config_t {
         max_freq_mhz: CPU_MAX_MHZ,
         min_freq_mhz: CPU_MIN_MHZ,
-        light_sleep_enable: true,
+        light_sleep_enable,
     };
     esp!(unsafe { esp_pm_configure(&config as *const _ as *mut _) })?;
-    log::info!("power: DFS {CPU_MIN_MHZ}-{CPU_MAX_MHZ} MHz, auto light sleep enabled");
+    log::info!(
+        "power: DFS {CPU_MIN_MHZ}-{CPU_MAX_MHZ} MHz, auto light sleep {}",
+        if light_sleep_enable {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
     Ok(())
 }
 

@@ -22,6 +22,9 @@ esp-idf-sys = { git = "https://github.com/esp-rs/esp-idf.git" }
 esp-idf-hal = { git = "https://github.com/esp-rs/esp-idf.git" }
 esp-idf-svc = { git = "https://github.com/esp-rs/esp-idf.git" }
 
+[features]
+no-light-sleep = []
+
 [dependencies]
 # Newer libc releases are incompatible with the ESP-IDF stat layout expected by nightly std.
 libc = "=0.2.185"

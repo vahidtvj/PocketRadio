@@ -103,12 +103,14 @@ detection 60. A 700 ms hold emits one `Long`; release then emits `Release` witho
 `Short`. The encoder retains half-step decoding, its 3 ms detent debounce, and the
 existing acceleration table. Sampling stops after 10 ms without an encoder edge.
 
-Idle inputs have no timer or polling. Each pin is armed for the level opposite its
-current reading, with one shared ISR that only disables that pin and notifies the
-main task. The task samples at 1 ms only until debouncers and the encoder settle,
-then rearms from fresh levels. A held button sleeps with release wake armed and a
-notification timeout for its long-press deadline. GPIO light-sleep wake is enabled
-once during initialization; no additional threads or PM locks are used.
+Idle inputs have no timer or polling. Debounced inputs are armed for the level
+opposite their stable state; encoder pins use their current reading. If the raw
+level already differs while arming, the level interrupt fires immediately. One
+shared ISR only disables that pin and notifies the main task. The task samples at
+1 ms only until debouncers and the encoder settle, then rearms. A held button
+sleeps with release wake armed and a notification timeout for its long-press
+deadline. GPIO light-sleep wake is enabled once during initialization; no
+additional threads or PM locks are used.
 
 GPIO2 and GPIO9 use their external pull-ups and floating input mode; the other
 inputs use internal pull-ups. High-value external pull-ups with floating input mode
@@ -146,6 +148,9 @@ a no-light-sleep PM lock only while the host is attached, keeping USB logs and
 flashing usable. A battery or power-only USB supply has no USB host connection, so
 automatic light sleep remains available. This option does not prevent manually
 requested light sleep.
+
+For A/B testing, build with `--features no-light-sleep` to set
+`light_sleep_enable=false`; the feature is off by default.
 
 For a fitted external 32.768 kHz crystal, change the generated sdkconfig (or the
 defaults before regenerating it) to:

@@ -35,15 +35,15 @@ pub struct InputConfig {
 pub const INPUT_PINS: [InputConfig; 7] = [
     InputConfig {
         pin: HEADPHONE_DETECT,
-        pull: InputPull::Up,
+        pull: InputPull::Floating,
     },
     InputConfig {
         pin: MW_SW,
-        pull: InputPull::Up,
+        pull: InputPull::Floating,
     },
     InputConfig {
         pin: ENCODER_SW,
-        pull: InputPull::Up,
+        pull: InputPull::Floating,
     },
     InputConfig {
         pin: SW2,
@@ -55,10 +55,10 @@ pub const INPUT_PINS: [InputConfig; 7] = [
     },
     InputConfig {
         pin: ENCODER_PINA,
-        pull: InputPull::Up,
+        pull: InputPull::Floating,
     },
     InputConfig {
         pin: ENCODER_PINB,
-        pull: InputPull::Up,
+        pull: InputPull::Floating,
     },
 ];
