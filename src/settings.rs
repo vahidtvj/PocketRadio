@@ -65,17 +65,22 @@ impl Settings {
         }
     }
 
-    pub fn set_volume(&mut self, headphones: bool, volume: u8) -> Result<(), EspError> {
+    pub fn set_volume(&mut self, headphones: bool, volume: u8) {
         if headphones {
-            self.nvs.set_u8(HEADPHONE_VOLUME_KEY, volume)?;
             self.headphone_volume = volume;
         } else {
-            self.nvs.set_u8(SPEAKER_VOLUME_KEY, volume)?;
             self.speaker_volume = volume;
         }
+    }
+
+    pub fn persist_volumes(&mut self) -> Result<(), EspError> {
+        self.nvs
+            .set_u8(HEADPHONE_VOLUME_KEY, self.headphone_volume)?;
+        self.nvs.set_u8(SPEAKER_VOLUME_KEY, self.speaker_volume)?;
         log::info!(
-            "NVS write: {} volume={volume}",
-            if headphones { "headphone" } else { "speaker" }
+            "NVS write: volumes headphone={} speaker={}",
+            self.headphone_volume,
+            self.speaker_volume
         );
         Ok(())
     }

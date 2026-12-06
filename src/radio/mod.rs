@@ -44,8 +44,6 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const SEEK_INTERVAL: Duration = Duration::from_millis(100);
 
 struct PendingSave {
-    headphones: bool,
-    volume: u8,
     band: u8,
     band_memory: [Option<BandMemory>; BAND_COUNT],
     changed_at: Instant,
@@ -105,7 +103,7 @@ fn run(
                             log::debug!("processing volume change to {volume}");
                             radio.apply(Cmd::SetVolume(volume));
                             send_volume_i2c(volume);
-                            queue_save(&state, headphones, &mut pending_save);
+                            queue_save(&state, &settings, headphones, &mut pending_save);
                         }
                         Cmd::AdjustVolume(delta) => {
                             let current = state.lock().unwrap().volume;
@@ -115,7 +113,7 @@ fn run(
                                 log::debug!("processing volume change to {volume}");
                                 radio.apply(Cmd::SetVolume(volume));
                                 send_volume_i2c(volume);
-                                queue_save(&state, headphones, &mut pending_save);
+                                queue_save(&state, &settings, headphones, &mut pending_save);
                             }
                         }
                         Cmd::SetHeadphonesDetected(detected) => {
@@ -130,12 +128,12 @@ fn run(
                         | Cmd::SetStep(_)) => {
                             log::debug!("processing {cmd:?}");
                             radio.apply(cmd);
-                            queue_save(&state, headphones, &mut pending_save);
+                            queue_save(&state, &settings, headphones, &mut pending_save);
                         }
                         Cmd::SetSeek(direction) => {
                             radio.apply(Cmd::SetSeek(direction));
                             if direction == 0 {
-                                queue_save(&state, headphones, &mut pending_save);
+                                queue_save(&state, &settings, headphones, &mut pending_save);
                             }
                         }
                         cmd => {
@@ -149,7 +147,7 @@ fn run(
                 if seeking {
                     radio.seek_step();
                     if state.lock().unwrap().seek == 0 {
-                        queue_save(&state, headphones, &mut pending_save);
+                        queue_save(&state, &settings, headphones, &mut pending_save);
                     }
                 } else if should_poll_status(state.lock().unwrap().power, status_subscribed) {
                     radio.simulate();
@@ -163,11 +161,18 @@ fn run(
     }
 }
 
-fn queue_save(state: &SharedState, headphones: bool, pending: &mut Option<PendingSave>) {
+fn queue_save(
+    state: &SharedState,
+    settings: &Arc<Mutex<Settings>>,
+    headphones: bool,
+    pending: &mut Option<PendingSave>,
+) {
     let state = state.lock().unwrap();
+    settings
+        .lock()
+        .unwrap()
+        .set_volume(headphones, state.volume);
     *pending = Some(PendingSave {
-        headphones,
-        volume: state.volume,
         band: state.band,
         band_memory: state.band_memory,
         changed_at: Instant::now(),
@@ -188,8 +193,8 @@ fn flush_save(settings: &Arc<Mutex<Settings>>, pending: &mut Option<PendingSave>
         return;
     };
     let mut settings = settings.lock().unwrap();
-    if let Err(err) = settings.set_volume(pending.headphones, pending.volume) {
-        log::error!("failed to persist volume: {err}");
+    if let Err(err) = settings.persist_volumes() {
+        log::error!("failed to persist volumes: {err}");
     }
     if let Err(err) = settings.set_band_state(pending.band, &pending.band_memory) {
         log::error!("failed to persist band state: {err}");
