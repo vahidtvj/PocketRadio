@@ -23,6 +23,9 @@ const FM_DEEMPHASIS: u16 = 1; // 50 us (AN332 property 0x1100)
 const STATUS_CTS: u8 = 0x80;
 const STATUS_ERR: u8 = 0x40;
 const STATUS_STCINT: u8 = 0x01;
+const STATUS_RDSINT: u8 = 0x04;
+const MAX_RDS_FIFO: usize = 25;
+const PS_DEBOUNCE: u8 = 2;
 
 const CMD_POWER_UP: u8 = 0x01;
 const CMD_GET_REV: u8 = 0x10;
@@ -32,11 +35,15 @@ const CMD_GET_INT_STATUS: u8 = 0x14;
 const CMD_FM_TUNE_FREQ: u8 = 0x20;
 const CMD_FM_TUNE_STATUS: u8 = 0x22;
 const CMD_FM_RSQ_STATUS: u8 = 0x23;
+const CMD_FM_RDS_STATUS: u8 = 0x24;
 
 const PROP_GPO_IEN: u16 = 0x0001;
 const PROP_FM_DEEMPHASIS: u16 = 0x1100;
 const PROP_FM_SEEK_BAND_BOTTOM: u16 = 0x1400;
 const PROP_FM_SEEK_BAND_TOP: u16 = 0x1401;
+const PROP_FM_RDS_INT_SOURCE: u16 = 0x1500;
+const PROP_FM_RDS_INT_FIFO_COUNT: u16 = 0x1501;
+const PROP_FM_RDS_CONFIG: u16 = 0x1502;
 const PROP_RX_VOLUME: u16 = 0x4000;
 const PROP_RX_HARD_MUTE: u16 = 0x4001;
 
@@ -173,6 +180,64 @@ struct SignalQuality {
     stereo: bool,
 }
 
+#[derive(Default)]
+struct PsDecoder {
+    chars: [u8; 8],
+    received: u8,
+    candidate: [u8; 8],
+    candidate_count: u8,
+    published: [u8; 8],
+}
+
+impl PsDecoder {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn push(&mut self, response: &[u8]) -> Option<String> {
+        let block_errors = response[11];
+        if (block_errors >> 4) & 3 == 3 || block_errors & 3 == 3 {
+            return None;
+        }
+        let block_b = u16::from_be_bytes([response[5], response[6]]);
+        if block_b & 0xf000 != 0 {
+            return None;
+        }
+        let segment = usize::from(block_b & 3);
+        self.chars[segment * 2] = ascii(response[9]);
+        self.chars[segment * 2 + 1] = ascii(response[10]);
+        self.received |= 1 << segment;
+        if self.received != 0x0f {
+            return None;
+        }
+        self.received = 0;
+
+        if self.chars == self.candidate {
+            self.candidate_count = self.candidate_count.saturating_add(1);
+        } else {
+            self.candidate = self.chars;
+            self.candidate_count = 1;
+        }
+        if self.candidate_count < PS_DEBOUNCE || self.published == self.candidate {
+            return None;
+        }
+        self.published = self.candidate;
+        let len = self
+            .published
+            .iter()
+            .rposition(|byte| *byte != 0 && *byte != b' ')
+            .map_or(0, |index| index + 1);
+        Some(String::from_utf8_lossy(&self.published[..len]).into_owned())
+    }
+}
+
+const fn ascii(byte: u8) -> u8 {
+    match byte {
+        0x20..=0x7e => byte,
+        _ => b'?',
+    }
+}
+
 pub struct Si4732<B, R, I> {
     bus: B,
     reset: R,
@@ -182,6 +247,7 @@ pub struct Si4732<B, R, I> {
     initialized: bool,
     ever_initialized: bool,
     tune_pending: bool,
+    ps: PsDecoder,
 }
 
 impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
@@ -201,6 +267,7 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
             initialized: false,
             ever_initialized: false,
             tune_pending: false,
+            ps: PsDecoder::default(),
         };
         if let Some(snapshot) = state_snapshot(&radio.state) {
             if snapshot.power {
@@ -212,6 +279,12 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
     }
 
     fn initialize(&mut self, state: &RadioState) -> Result<(), Error<B::Error, R::Error>> {
+        self.ps.reset();
+        self.state
+            .lock()
+            .map_err(|_| Error::StatePoisoned)?
+            .rds
+            .clear();
         log::info!("Si4732 RST low: reinitialize chip");
         self.reset.set_low().map_err(Error::Reset)?;
         thread::sleep(RESET_LOW_TIME);
@@ -242,14 +315,21 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
             response.bytes[7]
         );
 
-        self.set_property(PROP_GPO_IEN, u16::from(RADIO_INT_ENABLED))?;
+        self.set_property(PROP_GPO_IEN, if RADIO_INT_ENABLED { 0x0005 } else { 0 })?;
         self.set_property(PROP_FM_SEEK_BAND_BOTTOM, fm_units(64_000))?;
         self.set_property(PROP_FM_SEEK_BAND_TOP, fm_units(108_000))?;
         self.set_property(PROP_FM_DEEMPHASIS, FM_DEEMPHASIS)?;
         self.set_property(PROP_RX_VOLUME, u16::from(volume_to_chip(state.volume)))?;
         self.set_property(PROP_RX_HARD_MUTE, u16::from(state.muted) * 3)?;
+        if RADIO_INT_ENABLED {
+            self.set_property(PROP_FM_RDS_INT_SOURCE, 1)?;
+            self.set_property(PROP_FM_RDS_INT_FIFO_COUNT, 1)?;
+            // AN332's 3,2,3,3 thresholds; uncorrectable B/D blocks are rejected below.
+            self.set_property(PROP_FM_RDS_CONFIG, 0xef01)?;
+        }
         if state.band == BAND_FM && state.mode == Mode::Fm {
             self.tune(state.freq_khz)?;
+            self.interrupt.arm();
         }
         self.initialized = true;
         self.ever_initialized = true;
@@ -376,18 +456,32 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         self.read_rsq()
     }
 
-    fn check_tune_interrupt(&mut self) -> Result<(), Error<B::Error, R::Error>> {
-        if !self.tune_pending {
-            return Ok(());
-        }
+    fn check_interrupts(&mut self) -> Result<(), Error<B::Error, R::Error>> {
         let response = self.command(&[CMD_GET_INT_STATUS], 0)?;
-        if response.status & STATUS_STCINT == 0 {
-            return Ok(());
+        if response.status & STATUS_STCINT != 0 {
+            self.complete_tune()?;
+            self.tune_pending = false;
         }
-        let result = self.complete_tune();
-        self.tune_pending = false;
-        self.interrupt.disarm();
-        result
+        if response.status & STATUS_RDSINT != 0 {
+            self.read_rds()?;
+        }
+        Ok(())
+    }
+
+    fn read_rds(&mut self) -> Result<(), Error<B::Error, R::Error>> {
+        for _ in 0..MAX_RDS_FIFO {
+            let response = self.command(&[CMD_FM_RDS_STATUS, 1], 12)?;
+            let synchronized = response.bytes[1] & 1 != 0;
+            let group_lost = response.bytes[1] & 4 != 0;
+            let ps = (synchronized && !group_lost).then(|| self.ps.push(&response.bytes));
+            if let Some(Some(ps)) = ps {
+                self.state.lock().map_err(|_| Error::StatePoisoned)?.rds = ps;
+            }
+            if response.bytes[2] == 0 {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn read_rsq(&mut self) -> Result<(), Error<B::Error, R::Error>> {
@@ -439,6 +533,8 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
         };
         match cmd {
             Cmd::SetFreq(freq_khz) => {
+                self.ps.reset();
+                state.rds.clear();
                 state.seek = 0;
                 state.freq_khz = snap_frequency_with_step(state.band, freq_khz, state.step_khz);
                 remember_band(&mut state);
@@ -448,6 +544,8 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
                 if !valid_band(band) {
                     return;
                 }
+                self.ps.reset();
+                state.rds.clear();
                 state.seek = 0;
                 state.band = band;
                 let memory = state.band_memory[usize::from(band)]
@@ -478,6 +576,8 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
                 if !valid_mode(state.band, mode) {
                     return;
                 }
+                self.ps.reset();
+                state.rds.clear();
                 state.seek = 0;
                 state.mode = mode;
                 remember_band(&mut state);
@@ -540,6 +640,8 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
             if direction == 0 || !state.power {
                 return;
             }
+            self.ps.reset();
+            state.rds.clear();
             let band = band_definition(state.band);
             let step = u32::from(state.step_khz);
             let last = snap_frequency_with_step(state.band, band.max_khz, state.step_khz);
@@ -575,11 +677,20 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
 
     fn radio_int(&mut self) {
         self.interrupt.after_wake();
-        if !self.tune_pending {
+        let Some(snapshot) = state_snapshot(&self.state) else {
+            return;
+        };
+        let active = RADIO_INT_ENABLED
+            && self.initialized
+            && snapshot.power
+            && snapshot.band == BAND_FM
+            && snapshot.mode == Mode::Fm;
+        if !active {
+            self.interrupt.disarm();
             return;
         }
-        let result = self.check_tune_interrupt();
-        if self.tune_pending {
+        let result = self.check_interrupts();
+        if self.initialized {
             self.interrupt.arm();
         }
         self.finish(result);
@@ -615,6 +726,7 @@ fn command_name(command: u8) -> &'static str {
         CMD_FM_TUNE_FREQ => "FM_TUNE_FREQ",
         CMD_FM_TUNE_STATUS => "FM_TUNE_STATUS",
         CMD_FM_RSQ_STATUS => "FM_RSQ_STATUS",
+        CMD_FM_RDS_STATUS => "FM_RDS_STATUS",
         _ => "UNKNOWN",
     }
 }
@@ -725,6 +837,37 @@ mod tests {
             set_property_command(PROP_RX_HARD_MUTE, 3),
             [0x12, 0, 0x40, 0x01, 0, 3]
         );
+    }
+
+    fn ps_group(segment: u8, version_b: bool, text: [u8; 2], errors: u8) -> [u8; 15] {
+        let mut response = [0; 15];
+        response[1] = 1;
+        response[5] = if version_b { 0x08 } else { 0 };
+        response[6] = segment;
+        response[9..11].copy_from_slice(&text);
+        response[11] = errors;
+        response
+    }
+
+    #[test]
+    fn ps_decoder_tolerates_corrected_errors_and_debounces() {
+        let mut decoder = PsDecoder::default();
+        for (segment, text) in [(0, *b"SI"), (1, *b"LA"), (2, *b"BS"), (3, *b"  ")] {
+            assert_eq!(
+                decoder.push(&ps_group(segment, segment == 1, text, 0x11)),
+                None
+            );
+        }
+
+        assert_eq!(decoder.push(&ps_group(2, false, *b"XX", 3)), None);
+        for (segment, text) in [(0, *b"SI"), (1, *b"LA"), (2, *b"BS"), (3, *b"  ")] {
+            let result = decoder.push(&ps_group(segment, false, text, 0));
+            if segment < 3 {
+                assert_eq!(result, None);
+            } else {
+                assert_eq!(result.as_deref(), Some("SILABS"));
+            }
+        }
     }
 
     #[derive(Default)]
