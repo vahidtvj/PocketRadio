@@ -396,6 +396,8 @@ pub enum Cmd {
     SetMute(bool),
     SetSeek(i8),
     SetRxConfig(RxConfig),
+    #[cfg_attr(feature = "stub-radio", allow(dead_code))]
+    RadioInt,
 }
 
 pub type CmdSender = Sender<Cmd>;

@@ -26,15 +26,26 @@ use esp_idf_svc::{
         gpio::{Input, Output, PinDriver},
         i2c::I2cDriver,
     },
-    sys::{esp, gpio_hold_dis, gpio_hold_en, EspError},
+    sys::{
+        esp, gpio_hold_dis, gpio_hold_en, gpio_int_type_t_GPIO_INTR_NEGEDGE, gpio_intr_disable,
+        gpio_intr_enable, gpio_isr_handler_add, gpio_set_intr_type, tskTaskControlBlock,
+        ulTaskGenericNotifyTake, vPortYieldFromISR, vTaskGenericNotifyGiveFromISR,
+        xTaskGetCurrentTaskHandle, EspError,
+    },
 };
 #[cfg(not(feature = "stub-radio"))]
-use si4732::{I2cBus, ResetPin, Si4732, TraceBus};
+use si4732::{I2cBus, InterruptPin, ResetPin, Si4732, TraceBus};
+#[cfg(not(feature = "stub-radio"))]
+use std::ffi::c_void;
 
 pub trait Radio {
     fn apply(&mut self, cmd: Cmd);
     fn seek_step(&mut self);
     fn poll_status(&mut self);
+    fn radio_int(&mut self) {}
+    fn event_pending(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(not(feature = "stub-radio"))]
@@ -74,6 +85,100 @@ impl ResetPin for PinDriver<'static, Output> {
     }
 }
 
+#[cfg(not(feature = "stub-radio"))]
+struct RadioIsrContext {
+    task: *mut tskTaskControlBlock,
+}
+
+#[cfg(not(feature = "stub-radio"))]
+pub struct EspInterrupt {
+    _pin: PinDriver<'static, Input>,
+    _context: Box<RadioIsrContext>,
+    _forwarder: thread::JoinHandle<()>,
+}
+
+#[cfg(not(feature = "stub-radio"))]
+impl EspInterrupt {
+    pub fn new(pin: PinDriver<'static, Input>, commands: CmdSender) -> std::io::Result<Self> {
+        let (task_sender, task_receiver) = std::sync::mpsc::sync_channel(1);
+        let forwarder = thread::Builder::new()
+            .name("radio-int".into())
+            .stack_size(3072)
+            .spawn(move || {
+                let task = unsafe { xTaskGetCurrentTaskHandle() } as usize;
+                if task_sender.send(task).is_err() {
+                    return;
+                }
+                loop {
+                    unsafe { ulTaskGenericNotifyTake(0, 1, u32::MAX) };
+                    if commands.send(Cmd::RadioInt).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        let task = task_receiver.recv().map_err(std::io::Error::other)? as *mut tskTaskControlBlock;
+        let mut context = Box::new(RadioIsrContext { task });
+        esp!(unsafe {
+            gpio_isr_handler_add(
+                crate::pinout::RADIO_INT as _,
+                Some(radio_isr),
+                (&mut *context as *mut RadioIsrContext).cast::<c_void>(),
+            )
+        })
+        .map_err(std::io::Error::other)?;
+        Ok(Self {
+            _pin: pin,
+            _context: context,
+            _forwarder: forwarder,
+        })
+    }
+}
+
+#[cfg(not(feature = "stub-radio"))]
+impl InterruptPin for EspInterrupt {
+    fn arm(&mut self) {
+        unsafe {
+            if let Err(err) = esp!(gpio_hold_dis(crate::pinout::RADIO_INT as _)) {
+                log::error!("radio INT unhold failed: {err}");
+            }
+            if let Err(err) = esp!(gpio_set_intr_type(
+                crate::pinout::RADIO_INT as _,
+                gpio_int_type_t_GPIO_INTR_NEGEDGE
+            )) {
+                log::error!("radio INT config failed: {err}");
+            }
+            if let Err(err) = esp!(gpio_intr_enable(crate::pinout::RADIO_INT as _)) {
+                log::error!("radio INT arm failed: {err}");
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        if let Err(err) = esp!(unsafe { gpio_intr_disable(crate::pinout::RADIO_INT as _) }) {
+            log::error!("radio INT disarm failed: {err}");
+        }
+    }
+
+    fn after_wake(&mut self) {
+        if let Err(err) = esp!(unsafe { gpio_hold_dis(crate::pinout::RADIO_INT as _) }) {
+            log::error!("radio INT unhold failed: {err}");
+        }
+    }
+}
+
+#[cfg(not(feature = "stub-radio"))]
+unsafe extern "C" fn radio_isr(argument: *mut c_void) {
+    let context = unsafe { &*argument.cast::<RadioIsrContext>() };
+    unsafe {
+        gpio_intr_disable(crate::pinout::RADIO_INT as _);
+        let mut higher_priority_task_woken = 0;
+        vTaskGenericNotifyGiveFromISR(context.task, 0, &mut higher_priority_task_woken);
+        if higher_priority_task_woken != 0 {
+            vPortYieldFromISR();
+        }
+    }
+}
+
 pub const fn volume_to_chip(volume: u8) -> u8 {
     let volume = if volume > VOLUME_MAX {
         VOLUME_MAX
@@ -105,8 +210,20 @@ pub fn spawn(
                     reset,
                     interrupt,
                 } = hardware;
-                let _interrupt = interrupt;
-                Si4732::new(TraceBus::new(i2c), reset, state.clone(), events.clone())
+                let interrupt = match EspInterrupt::new(interrupt, command_sender.clone()) {
+                    Ok(interrupt) => interrupt,
+                    Err(err) => {
+                        log::error!("radio INT setup failed: {err}");
+                        return;
+                    }
+                };
+                Si4732::new(
+                    TraceBus::new(i2c),
+                    reset,
+                    interrupt,
+                    state.clone(),
+                    events.clone(),
+                )
             };
             run(
                 command_sender,
@@ -148,7 +265,7 @@ fn run<R: Radio>(
             let state = state.lock().unwrap();
             (state.power, state.seek != 0)
         };
-        let mut timeout = if seeking {
+        let mut timeout = if seeking || radio.event_pending() {
             Some(SEEK_INTERVAL)
         } else if should_poll_status(power, status_subscribed) {
             Some(STATUS_INTERVAL)
@@ -171,6 +288,7 @@ fn run<R: Radio>(
             Ok(first) => {
                 for cmd in coalesce_commands(first, &command_receiver) {
                     match cmd {
+                        Cmd::RadioInt => {}
                         Cmd::SetBle(enabled) => {
                             if !enabled {
                                 status_subscribed = false;
@@ -222,6 +340,7 @@ fn run<R: Radio>(
                             radio.apply(cmd);
                         }
                     }
+                    radio.radio_int();
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -233,6 +352,7 @@ fn run<R: Radio>(
                 } else if should_poll_status(state.lock().unwrap().power, status_subscribed) {
                     radio.poll_status();
                 }
+                radio.radio_int();
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 flush_save(&settings, &mut pending_save);

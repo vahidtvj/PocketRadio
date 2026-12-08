@@ -17,6 +17,7 @@ const CTS_TIMEOUT: Duration = Duration::from_millis(250);
 const STC_TIMEOUT: Duration = Duration::from_millis(500);
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const I2C_TRACE: bool = true;
+const RADIO_INT_ENABLED: bool = true;
 const FM_DEEMPHASIS: u16 = 1; // 50 us (AN332 property 0x1100)
 
 const STATUS_CTS: u8 = 0x80;
@@ -32,6 +33,7 @@ const CMD_FM_TUNE_FREQ: u8 = 0x20;
 const CMD_FM_TUNE_STATUS: u8 = 0x22;
 const CMD_FM_RSQ_STATUS: u8 = 0x23;
 
+const PROP_GPO_IEN: u16 = 0x0001;
 const PROP_FM_DEEMPHASIS: u16 = 0x1100;
 const PROP_FM_SEEK_BAND_BOTTOM: u16 = 0x1400;
 const PROP_FM_SEEK_BAND_TOP: u16 = 0x1401;
@@ -136,6 +138,12 @@ impl<B: I2cBus> I2cBus for TraceBus<B> {
     }
 }
 
+pub trait InterruptPin {
+    fn arm(&mut self);
+    fn disarm(&mut self);
+    fn after_wake(&mut self);
+}
+
 pub trait ResetPin {
     type Error: Debug;
 
@@ -165,24 +173,34 @@ struct SignalQuality {
     stereo: bool,
 }
 
-pub struct Si4732<B, R> {
+pub struct Si4732<B, R, I> {
     bus: B,
     reset: R,
+    interrupt: I,
     state: SharedState,
     events: SharedStateEvents,
     initialized: bool,
     ever_initialized: bool,
+    tune_pending: bool,
 }
 
-impl<B: I2cBus, R: ResetPin> Si4732<B, R> {
-    pub fn new(bus: B, reset: R, state: SharedState, events: SharedStateEvents) -> Self {
+impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
+    pub fn new(
+        bus: B,
+        reset: R,
+        interrupt: I,
+        state: SharedState,
+        events: SharedStateEvents,
+    ) -> Self {
         let mut radio = Self {
             bus,
             reset,
+            interrupt,
             state,
             events,
             initialized: false,
             ever_initialized: false,
+            tune_pending: false,
         };
         if let Some(snapshot) = state_snapshot(&radio.state) {
             if snapshot.power {
@@ -224,6 +242,7 @@ impl<B: I2cBus, R: ResetPin> Si4732<B, R> {
             response.bytes[7]
         );
 
+        self.set_property(PROP_GPO_IEN, u16::from(RADIO_INT_ENABLED))?;
         self.set_property(PROP_FM_SEEK_BAND_BOTTOM, fm_units(64_000))?;
         self.set_property(PROP_FM_SEEK_BAND_TOP, fm_units(108_000))?;
         self.set_property(PROP_FM_DEEMPHASIS, FM_DEEMPHASIS)?;
@@ -240,6 +259,8 @@ impl<B: I2cBus, R: ResetPin> Si4732<B, R> {
     fn finish(&mut self, result: Result<(), Error<B::Error, R::Error>>) {
         if let Err(err) = result {
             self.initialized = false;
+            self.tune_pending = false;
+            self.interrupt.disarm();
             log::error!("Si4732 command failed: {err:?}");
         }
     }
@@ -326,23 +347,47 @@ impl<B: I2cBus, R: ResetPin> Si4732<B, R> {
 
     fn tune(&mut self, freq_khz: u32) -> Result<(), Error<B::Error, R::Error>> {
         self.command(&fm_tune_command(freq_khz), 0)?;
+        if RADIO_INT_ENABLED {
+            self.tune_pending = true;
+            self.interrupt.arm();
+            return Ok(());
+        }
+
         let started = Instant::now();
         loop {
             let response = self.command(&[CMD_GET_INT_STATUS], 0)?;
             if response.status & STATUS_STCINT != 0 {
-                let response = self.command(&[CMD_FM_TUNE_STATUS, 1], 7)?;
-                let actual_freq = parse_fm_frequency(&response.bytes);
-                let mut state = self.state.lock().map_err(|_| Error::StatePoisoned)?;
-                state.freq_khz = actual_freq;
-                remember_band(&mut state);
-                drop(state);
-                return self.read_rsq();
+                return self.complete_tune();
             }
             if started.elapsed() >= STC_TIMEOUT {
                 return Err(Error::StcTimeout);
             }
             thread::sleep(STATUS_POLL_INTERVAL);
         }
+    }
+
+    fn complete_tune(&mut self) -> Result<(), Error<B::Error, R::Error>> {
+        let response = self.command(&[CMD_FM_TUNE_STATUS, 1], 7)?;
+        let actual_freq = parse_fm_frequency(&response.bytes);
+        let mut state = self.state.lock().map_err(|_| Error::StatePoisoned)?;
+        state.freq_khz = actual_freq;
+        remember_band(&mut state);
+        drop(state);
+        self.read_rsq()
+    }
+
+    fn check_tune_interrupt(&mut self) -> Result<(), Error<B::Error, R::Error>> {
+        if !self.tune_pending {
+            return Ok(());
+        }
+        let response = self.command(&[CMD_GET_INT_STATUS], 0)?;
+        if response.status & STATUS_STCINT == 0 {
+            return Ok(());
+        }
+        let result = self.complete_tune();
+        self.tune_pending = false;
+        self.interrupt.disarm();
+        result
     }
 
     fn read_rsq(&mut self) -> Result<(), Error<B::Error, R::Error>> {
@@ -363,6 +408,8 @@ impl<B: I2cBus, R: ResetPin> Si4732<B, R> {
     }
 
     fn power_down(&mut self) -> Result<(), Error<B::Error, R::Error>> {
+        self.tune_pending = false;
+        self.interrupt.disarm();
         let result = if self.initialized {
             self.command(&[CMD_POWER_DOWN], 0).map(|_| ())
         } else {
@@ -383,7 +430,7 @@ impl<B: I2cBus, R: ResetPin> Si4732<B, R> {
     }
 }
 
-impl<B: I2cBus, R: ResetPin> Radio for Si4732<B, R> {
+impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
     fn apply(&mut self, cmd: Cmd) {
         let shared = self.state.clone();
         let Ok(mut state) = shared.lock() else {
@@ -457,7 +504,8 @@ impl<B: I2cBus, R: ResetPin> Radio for Si4732<B, R> {
             Cmd::AdjustVolume(_)
             | Cmd::SetHeadphonesDetected(_)
             | Cmd::SetBle(_)
-            | Cmd::SetStatusSubscribed(_) => {}
+            | Cmd::SetStatusSubscribed(_)
+            | Cmd::RadioInt => {}
         }
         let snapshot = state.clone();
         drop(state);
@@ -525,6 +573,23 @@ impl<B: I2cBus, R: ResetPin> Radio for Si4732<B, R> {
         self.events.notify();
     }
 
+    fn radio_int(&mut self) {
+        self.interrupt.after_wake();
+        if !self.tune_pending {
+            return;
+        }
+        let result = self.check_tune_interrupt();
+        if self.tune_pending {
+            self.interrupt.arm();
+        }
+        self.finish(result);
+        self.events.notify();
+    }
+
+    fn event_pending(&self) -> bool {
+        self.tune_pending
+    }
+
     fn poll_status(&mut self) {
         let Some(snapshot) = state_snapshot(&self.state) else {
             return;
@@ -555,7 +620,11 @@ fn command_name(command: u8) -> &'static str {
 }
 
 const fn power_up_command() -> [u8; 3] {
-    [CMD_POWER_UP, 0x10, 0x05]
+    [
+        CMD_POWER_UP,
+        if RADIO_INT_ENABLED { 0x50 } else { 0x10 },
+        0x05,
+    ]
 }
 
 const fn fm_units(freq_khz: u32) -> u16 {
@@ -623,7 +692,7 @@ mod tests {
 
     #[test]
     fn power_up_uses_crystal_fm_and_analog_audio() {
-        assert_eq!(power_up_command(), [0x01, 0x10, 0x05]);
+        assert_eq!(power_up_command(), [0x01, 0x50, 0x05]);
     }
 
     #[test]
@@ -677,6 +746,13 @@ mod tests {
     }
 
     struct MockReset;
+    struct MockInterrupt;
+
+    impl InterruptPin for MockInterrupt {
+        fn arm(&mut self) {}
+        fn disarm(&mut self) {}
+        fn after_wake(&mut self) {}
+    }
 
     impl ResetPin for MockReset {
         type Error = &'static str;
@@ -694,7 +770,13 @@ mod tests {
     fn bus_errors_are_retried_and_reinitialize_on_the_next_command() {
         let state = std::sync::Arc::new(std::sync::Mutex::new(RadioState::default()));
         let events = std::sync::Arc::new(Default::default());
-        let mut radio = Si4732::new(FailingBus::default(), MockReset, state, events);
+        let mut radio = Si4732::new(
+            FailingBus::default(),
+            MockReset,
+            MockInterrupt,
+            state,
+            events,
+        );
         assert_eq!(radio.bus.writes, 2);
         assert!(!radio.initialized);
 

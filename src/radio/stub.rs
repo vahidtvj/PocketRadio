@@ -148,7 +148,8 @@ impl Radio for StubRadio {
             Cmd::AdjustVolume(_)
             | Cmd::SetHeadphonesDetected(_)
             | Cmd::SetBle(_)
-            | Cmd::SetStatusSubscribed(_) => {}
+            | Cmd::SetStatusSubscribed(_)
+            | Cmd::RadioInt => {}
         }
         drop(state);
         self.events.notify();
