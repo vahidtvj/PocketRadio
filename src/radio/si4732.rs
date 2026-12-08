@@ -30,6 +30,7 @@ const CMD_SET_PROPERTY: u8 = 0x12;
 const CMD_GET_INT_STATUS: u8 = 0x14;
 const CMD_FM_TUNE_FREQ: u8 = 0x20;
 const CMD_FM_TUNE_STATUS: u8 = 0x22;
+const CMD_FM_RSQ_STATUS: u8 = 0x23;
 
 const PROP_FM_DEEMPHASIS: u16 = 0x1100;
 const PROP_FM_SEEK_BAND_BOTTOM: u16 = 0x1400;
@@ -155,6 +156,13 @@ pub enum Error<BusError, ResetError> {
 struct Response {
     status: u8,
     bytes: [u8; 15],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SignalQuality {
+    rssi: u8,
+    snr: u8,
+    stereo: bool,
 }
 
 pub struct Si4732<B, R> {
@@ -327,13 +335,31 @@ impl<B: I2cBus, R: ResetPin> Si4732<B, R> {
                 let mut state = self.state.lock().map_err(|_| Error::StatePoisoned)?;
                 state.freq_khz = actual_freq;
                 remember_band(&mut state);
-                return Ok(());
+                drop(state);
+                return self.read_rsq();
             }
             if started.elapsed() >= STC_TIMEOUT {
                 return Err(Error::StcTimeout);
             }
             thread::sleep(STATUS_POLL_INTERVAL);
         }
+    }
+
+    fn read_rsq(&mut self) -> Result<(), Error<B::Error, R::Error>> {
+        let response = self.command(&[CMD_FM_RSQ_STATUS, 1], 7)?;
+        let quality = parse_fm_rsq(&response.bytes);
+        log::debug!(
+            "rsq rssi={} snr={} stereo={}",
+            quality.rssi,
+            quality.snr,
+            quality.stereo
+        );
+        let mut state = self.state.lock().map_err(|_| Error::StatePoisoned)?;
+        state.rssi = quality.rssi;
+        state.snr = quality.snr;
+        state.stereo = quality.stereo;
+        state.status_generation = state.status_generation.wrapping_add(1);
+        Ok(())
     }
 
     fn power_down(&mut self) -> Result<(), Error<B::Error, R::Error>> {
@@ -499,7 +525,19 @@ impl<B: I2cBus, R: ResetPin> Radio for Si4732<B, R> {
         self.events.notify();
     }
 
-    fn poll_status(&mut self) {}
+    fn poll_status(&mut self) {
+        let Some(snapshot) = state_snapshot(&self.state) else {
+            return;
+        };
+        if !snapshot.power || snapshot.band != BAND_FM || snapshot.mode != Mode::Fm {
+            return;
+        }
+        let result = self
+            .ensure_initialized(&snapshot)
+            .and_then(|()| self.read_rsq());
+        self.finish(result);
+        self.events.notify();
+    }
 }
 
 fn command_name(command: u8) -> &'static str {
@@ -511,6 +549,7 @@ fn command_name(command: u8) -> &'static str {
         CMD_GET_INT_STATUS => "GET_INT_STATUS",
         CMD_FM_TUNE_FREQ => "FM_TUNE_FREQ",
         CMD_FM_TUNE_STATUS => "FM_TUNE_STATUS",
+        CMD_FM_RSQ_STATUS => "FM_RSQ_STATUS",
         _ => "UNKNOWN",
     }
 }
@@ -543,6 +582,14 @@ fn set_property_command(property: u16, value: u16) -> [u8; 6] {
 
 fn parse_fm_frequency(response: &[u8]) -> u32 {
     u32::from(u16::from_be_bytes([response[1], response[2]])) * 10
+}
+
+fn parse_fm_rsq(response: &[u8]) -> SignalQuality {
+    SignalQuality {
+        rssi: response[3],
+        snr: response[4],
+        stereo: response[2] & 0x80 != 0,
+    }
 }
 
 fn state_snapshot(state: &SharedState) -> Option<RadioState> {
@@ -584,6 +631,19 @@ mod tests {
         assert_eq!(fm_units(98_800), 9_880);
         assert_eq!(fm_tune_command(98_800), [0x20, 0, 0x26, 0xac, 0]);
         assert_eq!(parse_fm_frequency(&[0, 0x26, 0xac]), 98_800);
+    }
+
+    #[test]
+    fn rsq_uses_chip_units_and_pilot_bit() {
+        assert_eq!(
+            parse_fm_rsq(&[0x00, 0x01, 0x80, 0x1e, 0x0e, 0x0e, 0x02]),
+            SignalQuality {
+                rssi: 30,
+                snr: 14,
+                stereo: true,
+            }
+        );
+        assert!(!parse_fm_rsq(&[0, 1, 0, 30, 14]).stereo);
     }
 
     #[test]

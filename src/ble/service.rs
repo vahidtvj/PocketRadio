@@ -488,7 +488,9 @@ fn send_command(
 }
 
 fn status_bytes(state: &RadioState) -> [u8; 3] {
-    [state.rssi, state.snr, state.stereo as u8]
+    let bytes = [state.rssi, state.snr, state.stereo as u8];
+    log::debug!("ble status bytes {:02x?}", bytes);
+    bytes
 }
 
 fn rx_config_bytes(config: RxConfig) -> [u8; 4] {
