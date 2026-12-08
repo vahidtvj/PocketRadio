@@ -10,6 +10,12 @@ mod state;
 
 use std::sync::{mpsc, Arc, Mutex};
 
+#[cfg(not(feature = "stub-radio"))]
+use esp_idf_svc::hal::{
+    gpio::Pull,
+    i2c::{I2cConfig, I2cDriver},
+    units::Hertz,
+};
 use esp_idf_svc::{
     hal::{
         gpio::{Level, Output, PinDriver},
@@ -34,7 +40,29 @@ fn set_audio_sel(audio_sel: &mut PinDriver<'_, Output>, headphones: bool) -> Res
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     esp_idf_svc::sys::link_patches();
-    esp_idf_svc::log::EspLogger::initialize_default();
+    let logger = esp_idf_svc::log::init_from_esp_idf();
+    log::set_max_level(log::LevelFilter::Debug);
+    logger
+        .filter()
+        .set_target_level("pocket_radio::radio::si4732", log::LevelFilter::Debug)?;
+    logger
+        .filter()
+        .set_target_level("pocket_radio::settings", log::LevelFilter::Off)?;
+    logger
+        .filter()
+        .set_target_level("pocket_radio::ble", log::LevelFilter::Off)?;
+    logger
+        .filter()
+        .set_target_level("pocket_radio::ble::connection", log::LevelFilter::Off)?;
+    logger
+        .filter()
+        .set_target_level("pocket_radio::ble::connection::imp", log::LevelFilter::Off)?;
+    logger
+        .filter()
+        .set_target_level("pocket_radio::ble::service", log::LevelFilter::Off)?;
+    logger
+        .filter()
+        .set_target_level("pocket_radio::ble::service::imp", log::LevelFilter::Off)?;
     power::configure()?;
 
     let settings = Settings::load()?;
@@ -59,6 +87,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state_events = Arc::new(StateEvents::default());
     let settings = Arc::new(Mutex::new(settings));
     let (command_sender, command_receiver) = mpsc::channel();
+    #[cfg(not(feature = "stub-radio"))]
+    let radio_hardware = {
+        let i2c = I2cDriver::new(
+            peripherals.i2c0,
+            peripherals.pins.gpio7,
+            peripherals.pins.gpio6,
+            &I2cConfig::new().baudrate(Hertz(pinout::RADIO_I2C_BAUDRATE_HZ)),
+        )?;
+        radio::Hardware {
+            i2c,
+            reset: PinDriver::output(peripherals.pins.gpio10)?,
+            interrupt: PinDriver::input(peripherals.pins.gpio1, Pull::Floating)?,
+        }
+    };
     radio::spawn(
         command_sender.clone(),
         command_receiver,
@@ -66,6 +108,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state_events.clone(),
         settings.clone(),
         headphones,
+        #[cfg(not(feature = "stub-radio"))]
+        radio_hardware,
     )?;
 
     if settings.lock().unwrap().ble_enabled {

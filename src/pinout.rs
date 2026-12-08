@@ -19,6 +19,8 @@ pub const SW3: u8 = 2; // IO2
 pub const RADIO_INT: u8 = 1; // IO1, reserved for a future input-table entry
 pub const RADIO_RST: u8 = 10; // IO10
 pub const RADIO_RST_ACTIVE_LEVEL: u8 = 0;
+pub const RADIO_I2C_ADDRESS: u8 = 0x63;
+pub const RADIO_I2C_BAUDRATE_HZ: u32 = 100_000;
 
 #[derive(Clone, Copy)]
 pub enum InputPull {

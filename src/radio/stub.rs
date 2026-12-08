@@ -1,3 +1,4 @@
+use super::{volume_to_chip, Radio};
 use crate::state::{
     band_definition, snap_frequency_with_step, valid_band, valid_mode, valid_step, BandMemory, Cmd,
     Mode, RadioState, SharedState, SharedStateEvents, VOLUME_MAX,
@@ -32,8 +33,10 @@ impl StubRadio {
             chip_volume,
         }
     }
+}
 
-    pub fn apply(&mut self, cmd: Cmd) {
+impl Radio for StubRadio {
+    fn apply(&mut self, cmd: Cmd) {
         let shared = self.state.clone();
         let mut state = shared.lock().unwrap();
         match cmd {
@@ -151,7 +154,7 @@ impl StubRadio {
         self.events.notify();
     }
 
-    pub fn simulate(&mut self) {
+    fn poll_status(&mut self) {
         if !self.state.lock().unwrap().power {
             return;
         }
@@ -163,7 +166,7 @@ impl StubRadio {
         self.events.notify();
     }
 
-    pub fn seek_step(&mut self) {
+    fn seek_step(&mut self) {
         let shared = self.state.clone();
         let mut state = shared.lock().unwrap();
         let direction = state.seek;
@@ -198,7 +201,9 @@ impl StubRadio {
         drop(state);
         self.events.notify();
     }
+}
 
+impl StubRadio {
     fn update_chip_volume(&mut self, state: &RadioState) {
         self.chip_volume = if state.muted || !state.power {
             0
@@ -239,15 +244,6 @@ impl StubRadio {
             state.rds
         );
     }
-}
-
-pub const fn volume_to_chip(volume: u8) -> u8 {
-    let volume = if volume > VOLUME_MAX {
-        VOLUME_MAX
-    } else {
-        volume
-    };
-    ((volume as u16 * 63 + 50) / 100) as u8
 }
 
 fn remember_band(state: &mut RadioState) {
@@ -365,7 +361,7 @@ mod tests {
 
         radio.apply(Cmd::SetPower(false));
         let off_generation = state.lock().unwrap().status_generation;
-        radio.simulate();
+        radio.poll_status();
         {
             let state = state.lock().unwrap();
             assert!(!state.power);

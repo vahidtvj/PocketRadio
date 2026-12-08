@@ -1,3 +1,6 @@
+#[cfg(not(feature = "stub-radio"))]
+mod si4732;
+#[cfg(any(feature = "stub-radio", test))]
 mod stub;
 
 use std::{
@@ -14,7 +17,71 @@ use crate::{
         SharedStateEvents, BAND_COUNT, VOLUME_MAX,
     },
 };
+#[cfg(feature = "stub-radio")]
 use stub::StubRadio;
+
+#[cfg(not(feature = "stub-radio"))]
+use esp_idf_svc::{
+    hal::{
+        gpio::{Input, Output, PinDriver},
+        i2c::I2cDriver,
+    },
+    sys::{esp, gpio_hold_dis, gpio_hold_en, EspError},
+};
+#[cfg(not(feature = "stub-radio"))]
+use si4732::{I2cBus, ResetPin, Si4732, TraceBus};
+
+pub trait Radio {
+    fn apply(&mut self, cmd: Cmd);
+    fn seek_step(&mut self);
+    fn poll_status(&mut self);
+}
+
+#[cfg(not(feature = "stub-radio"))]
+pub struct Hardware {
+    pub i2c: I2cDriver<'static>,
+    pub reset: PinDriver<'static, Output>,
+    pub interrupt: PinDriver<'static, Input>,
+}
+
+#[cfg(not(feature = "stub-radio"))]
+impl I2cBus for I2cDriver<'static> {
+    type Error = EspError;
+
+    fn write(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+        I2cDriver::write(self, crate::pinout::RADIO_I2C_ADDRESS, bytes, 100)
+    }
+
+    fn read(&mut self, buffer: &mut [u8]) -> Result<(), Self::Error> {
+        I2cDriver::read(self, crate::pinout::RADIO_I2C_ADDRESS, buffer, 100)
+    }
+}
+
+#[cfg(not(feature = "stub-radio"))]
+impl ResetPin for PinDriver<'static, Output> {
+    type Error = EspError;
+
+    fn set_low(&mut self) -> Result<(), Self::Error> {
+        esp!(unsafe { gpio_hold_dis(crate::pinout::RADIO_RST as _) })?;
+        PinDriver::set_low(self)?;
+        esp!(unsafe { gpio_hold_en(crate::pinout::RADIO_RST as _) })
+    }
+
+    fn set_high(&mut self) -> Result<(), Self::Error> {
+        esp!(unsafe { gpio_hold_dis(crate::pinout::RADIO_RST as _) })?;
+        PinDriver::set_high(self)?;
+        esp!(unsafe { gpio_hold_en(crate::pinout::RADIO_RST as _) })
+    }
+}
+
+pub const fn volume_to_chip(volume: u8) -> u8 {
+    let volume = if volume > VOLUME_MAX {
+        VOLUME_MAX
+    } else {
+        volume
+    };
+    ((volume as u16 * 63 + 50) / 100) as u8
+}
 
 pub fn spawn(
     command_sender: CmdSender,
@@ -23,11 +90,24 @@ pub fn spawn(
     events: SharedStateEvents,
     settings: Arc<Mutex<Settings>>,
     headphones: bool,
+    #[cfg(not(feature = "stub-radio"))] hardware: Hardware,
 ) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("radio".into())
         .stack_size(6144)
         .spawn(move || {
+            #[cfg(feature = "stub-radio")]
+            let radio = StubRadio::new(state.clone(), events.clone());
+            #[cfg(not(feature = "stub-radio"))]
+            let radio = {
+                let Hardware {
+                    i2c,
+                    reset,
+                    interrupt,
+                } = hardware;
+                let _interrupt = interrupt;
+                Si4732::new(TraceBus::new(i2c), reset, state.clone(), events.clone())
+            };
             run(
                 command_sender,
                 command_receiver,
@@ -35,6 +115,7 @@ pub fn spawn(
                 events,
                 settings,
                 headphones,
+                radio,
             )
         })
 }
@@ -49,15 +130,15 @@ struct PendingSave {
     changed_at: Instant,
 }
 
-fn run(
+fn run<R: Radio>(
     command_sender: CmdSender,
     command_receiver: Receiver<Cmd>,
     state: SharedState,
     events: SharedStateEvents,
     settings: Arc<Mutex<Settings>>,
     mut headphones: bool,
+    mut radio: R,
 ) {
-    let mut radio = StubRadio::new(state.clone(), events.clone());
     let mut pending_save: Option<PendingSave> = None;
     let mut status_subscribed = false;
 
@@ -150,7 +231,7 @@ fn run(
                         queue_save(&state, &settings, headphones, &mut pending_save);
                     }
                 } else if should_poll_status(state.lock().unwrap().power, status_subscribed) {
-                    radio.simulate();
+                    radio.poll_status();
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
