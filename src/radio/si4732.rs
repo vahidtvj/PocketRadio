@@ -7,7 +7,7 @@ use std::{
 use super::{volume_to_chip, Radio};
 use crate::state::{
     band_definition, snap_frequency_with_step, valid_band, valid_mode, valid_step, BandMemory, Cmd,
-    Mode, RadioState, SharedState, SharedStateEvents, BAND_FM, VOLUME_MAX,
+    Mode, RadioState, SharedState, SharedStateEvents, VOLUME_MAX,
 };
 
 const RESET_LOW_TIME: Duration = Duration::from_millis(1);
@@ -15,6 +15,7 @@ const RESET_RELEASE_TIME: Duration = Duration::from_millis(1);
 const CRYSTAL_START_TIME: Duration = Duration::from_millis(500);
 const CTS_TIMEOUT: Duration = Duration::from_millis(250);
 const STC_TIMEOUT: Duration = Duration::from_millis(500);
+const SEEK_TIMEOUT: Duration = Duration::from_secs(30);
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const I2C_TRACE: bool = true;
 const RADIO_INT_ENABLED: bool = true;
@@ -26,6 +27,13 @@ const STATUS_STCINT: u8 = 0x01;
 const STATUS_RDSINT: u8 = 0x04;
 const MAX_RDS_FIFO: usize = 25;
 const PS_DEBOUNCE: u8 = 2;
+const AM_MIN_KHZ: u32 = 149;
+const AM_MAX_KHZ: u32 = 23_000;
+const AM_SW_MIN_KHZ: u32 = 2_300;
+const FM_SEEK_RSSI: u16 = 20;
+const FM_SEEK_SNR: u16 = 3;
+const AM_SEEK_RSSI: u16 = 25;
+const AM_SEEK_SNR: u16 = 5;
 
 const CMD_POWER_UP: u8 = 0x01;
 const CMD_GET_REV: u8 = 0x10;
@@ -33,18 +41,31 @@ const CMD_POWER_DOWN: u8 = 0x11;
 const CMD_SET_PROPERTY: u8 = 0x12;
 const CMD_GET_INT_STATUS: u8 = 0x14;
 const CMD_FM_TUNE_FREQ: u8 = 0x20;
+const CMD_FM_SEEK_START: u8 = 0x21;
 const CMD_FM_TUNE_STATUS: u8 = 0x22;
 const CMD_FM_RSQ_STATUS: u8 = 0x23;
 const CMD_FM_RDS_STATUS: u8 = 0x24;
+const CMD_AM_TUNE_FREQ: u8 = 0x40;
+const CMD_AM_SEEK_START: u8 = 0x41;
+const CMD_AM_TUNE_STATUS: u8 = 0x42;
+const CMD_AM_RSQ_STATUS: u8 = 0x43;
 
 const PROP_GPO_IEN: u16 = 0x0001;
 const PROP_FM_DEEMPHASIS: u16 = 0x1100;
+const PROP_FM_SEEK_FREQ_SPACING: u16 = 0x1402;
+const PROP_FM_SEEK_TUNE_SNR_THRESHOLD: u16 = 0x1403;
+const PROP_FM_SEEK_TUNE_RSSI_THRESHOLD: u16 = 0x1404;
 const PROP_FM_SEEK_BAND_BOTTOM: u16 = 0x1400;
 const PROP_FM_SEEK_BAND_TOP: u16 = 0x1401;
 const PROP_FM_RDS_INT_SOURCE: u16 = 0x1500;
 const PROP_FM_RDS_INT_FIFO_COUNT: u16 = 0x1501;
 const PROP_FM_RDS_CONFIG: u16 = 0x1502;
 const PROP_RX_VOLUME: u16 = 0x4000;
+const PROP_AM_SEEK_BAND_BOTTOM: u16 = 0x3400;
+const PROP_AM_SEEK_BAND_TOP: u16 = 0x3401;
+const PROP_AM_SEEK_FREQ_SPACING: u16 = 0x3402;
+const PROP_AM_SEEK_TUNE_SNR_THRESHOLD: u16 = 0x3403;
+const PROP_AM_SEEK_TUNE_RSSI_THRESHOLD: u16 = 0x3404;
 const PROP_RX_HARD_MUTE: u16 = 0x4001;
 
 pub trait I2cBus {
@@ -247,6 +268,8 @@ pub struct Si4732<B, R, I> {
     initialized: bool,
     ever_initialized: bool,
     tune_pending: bool,
+    seeking_hardware: bool,
+    active_mode: Mode,
     ps: PsDecoder,
 }
 
@@ -267,6 +290,8 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
             initialized: false,
             ever_initialized: false,
             tune_pending: false,
+            seeking_hardware: false,
+            active_mode: Mode::Fm,
             ps: PsDecoder::default(),
         };
         if let Some(snapshot) = state_snapshot(&radio.state) {
@@ -279,6 +304,10 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
     }
 
     fn initialize(&mut self, state: &RadioState) -> Result<(), Error<B::Error, R::Error>> {
+        self.tune_pending = false;
+        self.seeking_hardware = false;
+        self.interrupt.disarm();
+        self.active_mode = state.mode;
         self.ps.reset();
         self.state
             .lock()
@@ -294,7 +323,7 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         thread::sleep(RESET_RELEASE_TIME);
 
         self.bus.begin_command(CMD_POWER_UP);
-        self.write_retry(&power_up_command())?;
+        self.write_retry(&power_up_command(state.mode))?;
         self.wait_cts()?;
         // AN332 POWER_UP: crystal RCLK needs 500 ms before the first tune.
         thread::sleep(CRYSTAL_START_TIME);
@@ -315,31 +344,73 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
             response.bytes[7]
         );
 
-        self.set_property(PROP_GPO_IEN, if RADIO_INT_ENABLED { 0x0005 } else { 0 })?;
-        self.set_property(PROP_FM_SEEK_BAND_BOTTOM, fm_units(64_000))?;
-        self.set_property(PROP_FM_SEEK_BAND_TOP, fm_units(108_000))?;
-        self.set_property(PROP_FM_DEEMPHASIS, FM_DEEMPHASIS)?;
+        self.set_property(
+            PROP_GPO_IEN,
+            match (RADIO_INT_ENABLED, state.mode) {
+                (true, Mode::Fm) => 0x0005,
+                (true, _) => 0x0001,
+                (false, _) => 0,
+            },
+        )?;
+        self.configure_band(state)?;
         self.set_property(PROP_RX_VOLUME, u16::from(volume_to_chip(state.volume)))?;
         self.set_property(PROP_RX_HARD_MUTE, u16::from(state.muted) * 3)?;
-        if RADIO_INT_ENABLED {
+        if RADIO_INT_ENABLED && state.mode == Mode::Fm {
             self.set_property(PROP_FM_RDS_INT_SOURCE, 1)?;
             self.set_property(PROP_FM_RDS_INT_FIFO_COUNT, 1)?;
             // AN332's 3,2,3,3 thresholds; uncorrectable B/D blocks are rejected below.
             self.set_property(PROP_FM_RDS_CONFIG, 0xef01)?;
         }
-        if state.band == BAND_FM && state.mode == Mode::Fm {
-            self.tune(state.freq_khz)?;
-            self.interrupt.arm();
-        }
+        self.tune(state.mode, state.freq_khz)?;
         self.initialized = true;
         self.ever_initialized = true;
         Ok(())
+    }
+
+    fn configure_band(&mut self, state: &RadioState) -> Result<(), Error<B::Error, R::Error>> {
+        match state.mode {
+            Mode::Fm => {
+                self.set_property(PROP_FM_SEEK_BAND_BOTTOM, fm_units(64_000))?;
+                self.set_property(PROP_FM_SEEK_BAND_TOP, fm_units(108_000))?;
+                self.set_property(PROP_FM_SEEK_FREQ_SPACING, state.step_khz / 10)?;
+                self.set_property(PROP_FM_SEEK_TUNE_SNR_THRESHOLD, FM_SEEK_SNR)?;
+                self.set_property(PROP_FM_SEEK_TUNE_RSSI_THRESHOLD, FM_SEEK_RSSI)?;
+                self.set_property(PROP_FM_DEEMPHASIS, FM_DEEMPHASIS)
+            }
+            Mode::Am => {
+                let band = band_definition(state.band);
+                self.set_property(
+                    PROP_AM_SEEK_BAND_BOTTOM,
+                    band.min_khz.clamp(AM_MIN_KHZ, AM_MAX_KHZ) as u16,
+                )?;
+                self.set_property(
+                    PROP_AM_SEEK_BAND_TOP,
+                    band.max_khz.clamp(AM_MIN_KHZ, AM_MAX_KHZ) as u16,
+                )?;
+                self.set_property(PROP_AM_SEEK_FREQ_SPACING, state.step_khz)?;
+                self.set_property(PROP_AM_SEEK_TUNE_SNR_THRESHOLD, AM_SEEK_SNR)?;
+                self.set_property(PROP_AM_SEEK_TUNE_RSSI_THRESHOLD, AM_SEEK_RSSI)
+            }
+            Mode::Lsb | Mode::Usb => Ok(()),
+        }
+    }
+
+    fn switch_function(&mut self, state: &RadioState) -> Result<(), Error<B::Error, R::Error>> {
+        self.tune_pending = false;
+        self.seeking_hardware = false;
+        self.interrupt.disarm();
+        if self.initialized {
+            self.command(&[CMD_POWER_DOWN], 0)?;
+        }
+        self.initialized = false;
+        self.initialize(state)
     }
 
     fn finish(&mut self, result: Result<(), Error<B::Error, R::Error>>) {
         if let Err(err) = result {
             self.initialized = false;
             self.tune_pending = false;
+            self.seeking_hardware = false;
             self.interrupt.disarm();
             log::error!("Si4732 command failed: {err:?}");
         }
@@ -425,8 +496,16 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         Ok(())
     }
 
-    fn tune(&mut self, freq_khz: u32) -> Result<(), Error<B::Error, R::Error>> {
-        self.command(&fm_tune_command(freq_khz), 0)?;
+    fn tune(&mut self, mode: Mode, freq_khz: u32) -> Result<(), Error<B::Error, R::Error>> {
+        if mode == Mode::Am && !(AM_MIN_KHZ..=AM_MAX_KHZ).contains(&freq_khz) {
+            log::warn!("Si4732 AM frequency {freq_khz} kHz is outside 149-23000 kHz");
+            return Ok(());
+        }
+        match mode {
+            Mode::Fm => self.command(&fm_tune_command(freq_khz), 0)?,
+            Mode::Am => self.command(&am_tune_command(freq_khz), 0)?,
+            Mode::Lsb | Mode::Usb => return Ok(()),
+        };
         if RADIO_INT_ENABLED {
             self.tune_pending = true;
             self.interrupt.arm();
@@ -446,14 +525,105 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         }
     }
 
-    fn complete_tune(&mut self) -> Result<(), Error<B::Error, R::Error>> {
-        let response = self.command(&[CMD_FM_TUNE_STATUS, 1], 7)?;
-        let actual_freq = parse_fm_frequency(&response.bytes);
+    fn start_seek(
+        &mut self,
+        direction: i8,
+        state: &RadioState,
+    ) -> Result<(), Error<B::Error, R::Error>> {
+        match state.mode {
+            Mode::Fm => self.command(&fm_seek_command(direction), 0)?,
+            Mode::Am => self.command(&am_seek_command(direction, state.freq_khz), 0)?,
+            Mode::Lsb | Mode::Usb => return Ok(()),
+        };
+        self.tune_pending = true;
+        self.seeking_hardware = true;
+        self.interrupt.arm();
+        if RADIO_INT_ENABLED {
+            return Ok(());
+        }
+        self.wait_for_seek_completion(SEEK_TIMEOUT, true)
+    }
+
+    fn cancel_seek(&mut self, update_state: bool) -> Result<(), Error<B::Error, R::Error>> {
+        if !self.seeking_hardware {
+            return Ok(());
+        }
+        match self.active_mode {
+            Mode::Fm => self.command(&[CMD_FM_TUNE_STATUS, 2], 7)?,
+            Mode::Am => self.command(&[CMD_AM_TUNE_STATUS, 2], 7)?,
+            Mode::Lsb | Mode::Usb => return Ok(()),
+        };
+        self.wait_for_seek_completion(STC_TIMEOUT, update_state)
+    }
+
+    fn wait_for_seek_completion(
+        &mut self,
+        timeout: Duration,
+        update_state: bool,
+    ) -> Result<(), Error<B::Error, R::Error>> {
+        let started = Instant::now();
+        loop {
+            let response = self.command(&[CMD_GET_INT_STATUS], 0)?;
+            if response.status & STATUS_STCINT != 0 {
+                if update_state {
+                    self.complete_tune()?;
+                } else {
+                    self.tune_status(1)?;
+                }
+                self.tune_pending = false;
+                self.seeking_hardware = false;
+                return Ok(());
+            }
+            if started.elapsed() >= timeout {
+                return Err(Error::StcTimeout);
+            }
+            thread::sleep(STATUS_POLL_INTERVAL);
+        }
+    }
+
+    fn tune_status(&mut self, argument: u8) -> Result<Response, Error<B::Error, R::Error>> {
+        match self.active_mode {
+            Mode::Fm => self.command(&[CMD_FM_TUNE_STATUS, argument], 7),
+            Mode::Am => self.command(&[CMD_AM_TUNE_STATUS, argument], 7),
+            Mode::Lsb | Mode::Usb => self.command(&[CMD_FM_TUNE_STATUS, argument], 7),
+        }
+    }
+
+    fn read_seek_progress(&mut self) -> Result<(), Error<B::Error, R::Error>> {
+        let response = self.tune_status(0)?;
+        let actual_freq = match self.active_mode {
+            Mode::Fm => parse_fm_frequency(&response.bytes),
+            Mode::Am => parse_am_frequency(&response.bytes),
+            Mode::Lsb | Mode::Usb => return Ok(()),
+        };
         let mut state = self.state.lock().map_err(|_| Error::StatePoisoned)?;
         state.freq_khz = actual_freq;
         remember_band(&mut state);
+        Ok(())
+    }
+
+    fn complete_tune(&mut self) -> Result<(), Error<B::Error, R::Error>> {
+        let was_seek = self.seeking_hardware;
+        let response = self.tune_status(1)?;
+        let actual_freq = match self.active_mode {
+            Mode::Fm => parse_fm_frequency(&response.bytes),
+            Mode::Am => parse_am_frequency(&response.bytes),
+            Mode::Lsb | Mode::Usb => return Ok(()),
+        };
+        let mut state = self.state.lock().map_err(|_| Error::StatePoisoned)?;
+        state.freq_khz = actual_freq;
+        if was_seek {
+            state.seek = 0;
+            state.rds.clear();
+            self.ps.reset();
+        }
+        remember_band(&mut state);
         drop(state);
-        self.read_rsq()
+        self.read_rsq()?;
+        if was_seek && self.active_mode == Mode::Fm && RADIO_INT_ENABLED {
+            self.set_property(PROP_FM_RDS_CONFIG, 0xef01)?;
+        }
+        Ok(())
     }
 
     fn check_interrupts(&mut self) -> Result<(), Error<B::Error, R::Error>> {
@@ -461,8 +631,9 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         if response.status & STATUS_STCINT != 0 {
             self.complete_tune()?;
             self.tune_pending = false;
+            self.seeking_hardware = false;
         }
-        if response.status & STATUS_RDSINT != 0 {
+        if self.active_mode == Mode::Fm && response.status & STATUS_RDSINT != 0 {
             self.read_rds()?;
         }
         Ok(())
@@ -485,8 +656,16 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
     }
 
     fn read_rsq(&mut self) -> Result<(), Error<B::Error, R::Error>> {
-        let response = self.command(&[CMD_FM_RSQ_STATUS, 1], 7)?;
-        let quality = parse_fm_rsq(&response.bytes);
+        let response = match self.active_mode {
+            Mode::Fm => self.command(&[CMD_FM_RSQ_STATUS, 1], 7)?,
+            Mode::Am => self.command(&[CMD_AM_RSQ_STATUS, 1], 5)?,
+            Mode::Lsb | Mode::Usb => return Ok(()),
+        };
+        let quality = match self.active_mode {
+            Mode::Fm => parse_fm_rsq(&response.bytes),
+            Mode::Am => parse_am_rsq(&response.bytes),
+            Mode::Lsb | Mode::Usb => return Ok(()),
+        };
         log::debug!(
             "rsq rssi={} snr={} stereo={}",
             quality.rssi,
@@ -497,12 +676,16 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         state.rssi = quality.rssi;
         state.snr = quality.snr;
         state.stereo = quality.stereo;
+        if self.active_mode != Mode::Fm {
+            state.rds.clear();
+        }
         state.status_generation = state.status_generation.wrapping_add(1);
         Ok(())
     }
 
     fn power_down(&mut self) -> Result<(), Error<B::Error, R::Error>> {
         self.tune_pending = false;
+        self.seeking_hardware = false;
         self.interrupt.disarm();
         let result = if self.initialized {
             self.command(&[CMD_POWER_DOWN], 0).map(|_| ())
@@ -586,6 +769,8 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
                 if !valid_step(state.mode, step_khz) {
                     return;
                 }
+                self.ps.reset();
+                state.rds.clear();
                 state.seek = 0;
                 state.step_khz = step_khz;
                 state.freq_khz = snap_frequency_with_step(state.band, state.freq_khz, step_khz);
@@ -597,6 +782,10 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
                     || (direction != 0 && (state.mode.is_ssb() || !state.power))
                 {
                     return;
+                }
+                if direction != 0 {
+                    self.ps.reset();
+                    state.rds.clear();
                 }
                 state.seek = direction;
             }
@@ -610,20 +799,49 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
         let snapshot = state.clone();
         drop(state);
 
+        let was_initialized = self.initialized;
+        let function_changed = was_initialized && self.active_mode != snapshot.mode;
         let result = if !snapshot.power {
             self.power_down()
         } else {
-            self.ensure_initialized(&snapshot).and_then(|()| match cmd {
-                Cmd::SetVolume(volume) => {
-                    self.set_property(PROP_RX_VOLUME, u16::from(volume_to_chip(volume)))
+            self.ensure_initialized(&snapshot).and_then(|()| {
+                if !was_initialized {
+                    return Ok(());
                 }
-                Cmd::SetMute(muted) => self.set_property(PROP_RX_HARD_MUTE, u16::from(muted) * 3),
-                Cmd::SetFreq(_) | Cmd::SetBand(_) | Cmd::SetMode(_)
-                    if snapshot.band == BAND_FM && snapshot.mode == Mode::Fm =>
-                {
-                    self.tune(snapshot.freq_khz)
+                if function_changed {
+                    return self.switch_function(&snapshot);
                 }
-                _ => Ok(()),
+                if matches!(
+                    cmd,
+                    Cmd::SetFreq(_)
+                        | Cmd::SetBand(_)
+                        | Cmd::SetMode(_)
+                        | Cmd::SetStep(_)
+                        | Cmd::SetSeek(_)
+                ) {
+                    self.cancel_seek(!matches!(cmd, Cmd::SetSeek(0)))?;
+                }
+                match cmd {
+                    Cmd::SetVolume(volume) => {
+                        self.set_property(PROP_RX_VOLUME, u16::from(volume_to_chip(volume)))
+                    }
+                    Cmd::SetMute(muted) => {
+                        self.set_property(PROP_RX_HARD_MUTE, u16::from(muted) * 3)
+                    }
+                    Cmd::SetSeek(0) => Ok(()),
+                    Cmd::SetSeek(direction) => self.start_seek(direction, &snapshot),
+                    Cmd::SetStep(_) => {
+                        self.configure_band(&snapshot)?;
+                        self.tune(snapshot.mode, snapshot.freq_khz)
+                    }
+                    Cmd::SetFreq(_) | Cmd::SetBand(_) | Cmd::SetMode(_) => {
+                        if matches!(cmd, Cmd::SetBand(_)) {
+                            self.configure_band(&snapshot)?;
+                        }
+                        self.tune(snapshot.mode, snapshot.freq_khz)
+                    }
+                    _ => Ok(()),
+                }
             })
         };
         self.finish(result);
@@ -631,46 +849,10 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
     }
 
     fn seek_step(&mut self) {
-        let Some((freq_khz, powered)) = ({
-            let Ok(mut state) = self.state.lock() else {
-                log::error!("Si4732 state lock poisoned");
-                return;
-            };
-            let direction = state.seek;
-            if direction == 0 || !state.power {
-                return;
-            }
-            self.ps.reset();
-            state.rds.clear();
-            let band = band_definition(state.band);
-            let step = u32::from(state.step_khz);
-            let last = snap_frequency_with_step(state.band, band.max_khz, state.step_khz);
-            state.freq_khz = if direction > 0 {
-                if state.freq_khz >= last {
-                    band.min_khz
-                } else {
-                    (state.freq_khz + step).min(last)
-                }
-            } else if state.freq_khz <= band.min_khz {
-                last
-            } else {
-                state.freq_khz.saturating_sub(step).max(band.min_khz)
-            };
-            remember_band(&mut state);
-            Some((state.freq_khz, state.power))
-        }) else {
+        if !self.seeking_hardware {
             return;
-        };
-        let result = if powered && freq_khz >= 64_000 {
-            if let Some(snapshot) = state_snapshot(&self.state) {
-                self.ensure_initialized(&snapshot)
-                    .and_then(|()| self.tune(freq_khz))
-            } else {
-                Err(Error::StatePoisoned)
-            }
-        } else {
-            Ok(())
-        };
+        }
+        let result = self.read_seek_progress();
         self.finish(result);
         self.events.notify();
     }
@@ -680,11 +862,7 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
         let Some(snapshot) = state_snapshot(&self.state) else {
             return;
         };
-        let active = RADIO_INT_ENABLED
-            && self.initialized
-            && snapshot.power
-            && snapshot.band == BAND_FM
-            && snapshot.mode == Mode::Fm;
+        let active = RADIO_INT_ENABLED && self.initialized && snapshot.power;
         if !active {
             self.interrupt.disarm();
             return;
@@ -705,7 +883,7 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
         let Some(snapshot) = state_snapshot(&self.state) else {
             return;
         };
-        if !snapshot.power || snapshot.band != BAND_FM || snapshot.mode != Mode::Fm {
+        if !snapshot.power {
             return;
         }
         let result = self
@@ -724,17 +902,26 @@ fn command_name(command: u8) -> &'static str {
         CMD_SET_PROPERTY => "SET_PROPERTY",
         CMD_GET_INT_STATUS => "GET_INT_STATUS",
         CMD_FM_TUNE_FREQ => "FM_TUNE_FREQ",
+        CMD_FM_SEEK_START => "FM_SEEK_START",
         CMD_FM_TUNE_STATUS => "FM_TUNE_STATUS",
         CMD_FM_RSQ_STATUS => "FM_RSQ_STATUS",
         CMD_FM_RDS_STATUS => "FM_RDS_STATUS",
+        CMD_AM_TUNE_FREQ => "AM_TUNE_FREQ",
+        CMD_AM_SEEK_START => "AM_SEEK_START",
+        CMD_AM_TUNE_STATUS => "AM_TUNE_STATUS",
+        CMD_AM_RSQ_STATUS => "AM_RSQ_STATUS",
         _ => "UNKNOWN",
     }
 }
 
-const fn power_up_command() -> [u8; 3] {
+const fn power_up_command(mode: Mode) -> [u8; 3] {
+    let function = match mode {
+        Mode::Fm => 0,
+        _ => 1,
+    };
     [
         CMD_POWER_UP,
-        if RADIO_INT_ENABLED { 0x50 } else { 0x10 },
+        (if RADIO_INT_ENABLED { 0x50 } else { 0x10 }) | function,
         0x05,
     ]
 }
@@ -746,6 +933,36 @@ const fn fm_units(freq_khz: u32) -> u16 {
 fn fm_tune_command(freq_khz: u32) -> [u8; 5] {
     let freq = fm_units(freq_khz).to_be_bytes();
     [CMD_FM_TUNE_FREQ, 0, freq[0], freq[1], 0]
+}
+
+fn fm_seek_command(direction: i8) -> [u8; 2] {
+    [CMD_FM_SEEK_START, seek_arguments(direction)]
+}
+
+fn am_seek_command(direction: i8, freq_khz: u32) -> [u8; 6] {
+    let antenna_capacitor = if freq_khz >= AM_SW_MIN_KHZ { 1 } else { 0 };
+    [
+        CMD_AM_SEEK_START,
+        seek_arguments(direction),
+        0,
+        0,
+        0,
+        antenna_capacitor,
+    ]
+}
+
+const fn seek_arguments(direction: i8) -> u8 {
+    if direction > 0 {
+        0x0c
+    } else {
+        0x04
+    }
+}
+
+fn am_tune_command(freq_khz: u32) -> [u8; 6] {
+    let freq = (freq_khz as u16).to_be_bytes();
+    let antenna_capacitor = if freq_khz >= AM_SW_MIN_KHZ { 1 } else { 0 };
+    [CMD_AM_TUNE_FREQ, 0, freq[0], freq[1], 0, antenna_capacitor]
 }
 
 fn set_property_command(property: u16, value: u16) -> [u8; 6] {
@@ -765,11 +982,23 @@ fn parse_fm_frequency(response: &[u8]) -> u32 {
     u32::from(u16::from_be_bytes([response[1], response[2]])) * 10
 }
 
+fn parse_am_frequency(response: &[u8]) -> u32 {
+    u32::from(u16::from_be_bytes([response[1], response[2]]))
+}
+
 fn parse_fm_rsq(response: &[u8]) -> SignalQuality {
     SignalQuality {
         rssi: response[3],
         snr: response[4],
         stereo: response[2] & 0x80 != 0,
+    }
+}
+
+fn parse_am_rsq(response: &[u8]) -> SignalQuality {
+    SignalQuality {
+        rssi: response[3],
+        snr: response[4],
+        stereo: false,
     }
 }
 
@@ -804,7 +1033,8 @@ mod tests {
 
     #[test]
     fn power_up_uses_crystal_fm_and_analog_audio() {
-        assert_eq!(power_up_command(), [0x01, 0x50, 0x05]);
+        assert_eq!(power_up_command(Mode::Fm), [0x01, 0x50, 0x05]);
+        assert_eq!(power_up_command(Mode::Am), [0x01, 0x51, 0x05]);
     }
 
     #[test]
@@ -812,6 +1042,21 @@ mod tests {
         assert_eq!(fm_units(98_800), 9_880);
         assert_eq!(fm_tune_command(98_800), [0x20, 0, 0x26, 0xac, 0]);
         assert_eq!(parse_fm_frequency(&[0, 0x26, 0xac]), 98_800);
+    }
+
+    #[test]
+    fn am_frequency_uses_khz_and_sw_antenna_capacitor() {
+        assert_eq!(am_tune_command(1_000), [0x40, 0, 0x03, 0xe8, 0, 0]);
+        assert_eq!(am_tune_command(10_000), [0x40, 0, 0x27, 0x10, 0, 1]);
+        assert_eq!(parse_am_frequency(&[0, 0x03, 0xe8]), 1_000);
+    }
+
+    #[test]
+    fn seek_wraps_in_the_requested_direction() {
+        assert_eq!(fm_seek_command(1), [0x21, 0x0c]);
+        assert_eq!(fm_seek_command(-1), [0x21, 0x04]);
+        assert_eq!(am_seek_command(1, 10_000), [0x41, 0x0c, 0, 0, 0, 1]);
+        assert_eq!(am_seek_command(-1, 1_000), [0x41, 0x04, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -825,6 +1070,14 @@ mod tests {
             }
         );
         assert!(!parse_fm_rsq(&[0, 1, 0, 30, 14]).stereo);
+        assert_eq!(
+            parse_am_rsq(&[0, 1, 0, 42, 26]),
+            SignalQuality {
+                rssi: 42,
+                snr: 26,
+                stereo: false,
+            }
+        );
     }
 
     #[test]

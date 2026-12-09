@@ -346,9 +346,6 @@ fn run<R: Radio>(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if seeking {
                     radio.seek_step();
-                    if state.lock().unwrap().seek == 0 {
-                        queue_save(&state, &settings, headphones, &mut pending_save);
-                    }
                 } else if should_poll_status(state.lock().unwrap().power, status_subscribed) {
                     radio.poll_status();
                 }
@@ -358,6 +355,9 @@ fn run<R: Radio>(
                 flush_save(&settings, &mut pending_save);
                 break;
             }
+        }
+        if seeking && state.lock().unwrap().seek == 0 {
+            queue_save(&state, &settings, headphones, &mut pending_save);
         }
     }
 }
