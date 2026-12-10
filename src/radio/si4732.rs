@@ -7,7 +7,7 @@ use std::{
 use super::{volume_to_chip, Radio};
 use crate::state::{
     band_definition, snap_frequency_with_step, valid_band, valid_mode, valid_step, BandMemory, Cmd,
-    Mode, RadioState, SharedState, SharedStateEvents, VOLUME_MAX,
+    Mode, RadioState, RxConfig, SharedState, SharedStateEvents, VOLUME_MAX,
 };
 
 const RESET_LOW_TIME: Duration = Duration::from_millis(1);
@@ -49,6 +49,7 @@ const CMD_AM_TUNE_FREQ: u8 = 0x40;
 const CMD_AM_SEEK_START: u8 = 0x41;
 const CMD_AM_TUNE_STATUS: u8 = 0x42;
 const CMD_AM_RSQ_STATUS: u8 = 0x43;
+const CMD_AM_AGC_OVERRIDE: u8 = 0x48;
 
 const PROP_GPO_IEN: u16 = 0x0001;
 const PROP_FM_DEEMPHASIS: u16 = 0x1100;
@@ -61,6 +62,8 @@ const PROP_FM_RDS_INT_SOURCE: u16 = 0x1500;
 const PROP_FM_RDS_INT_FIFO_COUNT: u16 = 0x1501;
 const PROP_FM_RDS_CONFIG: u16 = 0x1502;
 const PROP_RX_VOLUME: u16 = 0x4000;
+const PROP_AM_CHANNEL_FILTER: u16 = 0x3102;
+const PROP_AM_SOFT_MUTE_MAX_ATTENUATION: u16 = 0x3302;
 const PROP_AM_SEEK_BAND_BOTTOM: u16 = 0x3400;
 const PROP_AM_SEEK_BAND_TOP: u16 = 0x3401;
 const PROP_AM_SEEK_FREQ_SPACING: u16 = 0x3402;
@@ -355,6 +358,7 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         self.configure_band(state)?;
         self.set_property(PROP_RX_VOLUME, u16::from(volume_to_chip(state.volume)))?;
         self.set_property(PROP_RX_HARD_MUTE, u16::from(state.muted) * 3)?;
+        self.apply_rx_config(state.rx_config)?;
         if RADIO_INT_ENABLED && state.mode == Mode::Fm {
             self.set_property(PROP_FM_RDS_INT_SOURCE, 1)?;
             self.set_property(PROP_FM_RDS_INT_FIFO_COUNT, 1)?;
@@ -393,6 +397,19 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
             }
             Mode::Lsb | Mode::Usb => Ok(()),
         }
+    }
+
+    fn apply_rx_config(&mut self, config: RxConfig) -> Result<(), Error<B::Error, R::Error>> {
+        if self.active_mode != Mode::Am {
+            return Ok(());
+        }
+        self.set_property(PROP_AM_CHANNEL_FILTER, u16::from(config.bandwidth))?;
+        self.command(&am_agc_override_command(config), 0)?;
+        // The BLE range is deliberately limited to 0-32 dB; the chip's upper limit is unverified.
+        self.set_property(
+            PROP_AM_SOFT_MUTE_MAX_ATTENUATION,
+            u16::from(config.softmute),
+        )
     }
 
     fn switch_function(&mut self, state: &RadioState) -> Result<(), Error<B::Error, R::Error>> {
@@ -684,14 +701,18 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
     }
 
     fn power_down(&mut self) -> Result<(), Error<B::Error, R::Error>> {
-        self.tune_pending = false;
-        self.seeking_hardware = false;
         self.interrupt.disarm();
         let result = if self.initialized {
-            self.command(&[CMD_POWER_DOWN], 0).map(|_| ())
+            (|| {
+                self.set_property(PROP_RX_HARD_MUTE, 3)?;
+                self.cancel_seek(false)?;
+                self.command(&[CMD_POWER_DOWN], 0).map(|_| ())
+            })()
         } else {
             Ok(())
         };
+        self.tune_pending = false;
+        self.seeking_hardware = false;
         self.initialized = false;
         log::info!("Si4732 RST low: power off and hold output");
         self.reset.set_low().map_err(Error::Reset)?;
@@ -828,6 +849,7 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
                     Cmd::SetMute(muted) => {
                         self.set_property(PROP_RX_HARD_MUTE, u16::from(muted) * 3)
                     }
+                    Cmd::SetRxConfig(config) => self.apply_rx_config(config),
                     Cmd::SetSeek(0) => Ok(()),
                     Cmd::SetSeek(direction) => self.start_seek(direction, &snapshot),
                     Cmd::SetStep(_) => {
@@ -910,6 +932,7 @@ fn command_name(command: u8) -> &'static str {
         CMD_AM_SEEK_START => "AM_SEEK_START",
         CMD_AM_TUNE_STATUS => "AM_TUNE_STATUS",
         CMD_AM_RSQ_STATUS => "AM_RSQ_STATUS",
+        CMD_AM_AGC_OVERRIDE => "AM_AGC_OVERRIDE",
         _ => "UNKNOWN",
     }
 }
@@ -957,6 +980,15 @@ const fn seek_arguments(direction: i8) -> u8 {
     } else {
         0x04
     }
+}
+
+fn am_agc_override_command(config: RxConfig) -> [u8; 3] {
+    let enabled = config.agc != 0;
+    [
+        CMD_AM_AGC_OVERRIDE,
+        u8::from(!enabled),
+        if enabled { 0 } else { config.attenuation },
+    ]
 }
 
 fn am_tune_command(freq_khz: u32) -> [u8; 6] {
@@ -1077,6 +1109,32 @@ mod tests {
                 snr: 26,
                 stereo: false,
             }
+        );
+    }
+
+    #[test]
+    fn rx_config_encoding_matches_am_layout() {
+        let config = RxConfig {
+            bandwidth: 6,
+            agc: 0,
+            attenuation: 37,
+            softmute: 32,
+        };
+        assert_eq!(
+            set_property_command(PROP_AM_CHANNEL_FILTER, u16::from(config.bandwidth)),
+            [0x12, 0, 0x31, 0x02, 0, 6]
+        );
+        assert_eq!(am_agc_override_command(config), [0x48, 1, 37]);
+        assert_eq!(
+            am_agc_override_command(RxConfig { agc: 1, ..config }),
+            [0x48, 0, 0]
+        );
+        assert_eq!(
+            set_property_command(
+                PROP_AM_SOFT_MUTE_MAX_ATTENUATION,
+                u16::from(config.softmute)
+            ),
+            [0x12, 0, 0x33, 0x02, 0, 32]
         );
     }
 

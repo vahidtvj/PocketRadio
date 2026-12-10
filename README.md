@@ -1,6 +1,25 @@
 # PocketRadio firmware
 
-ESP32-C3 BLE radio firmware with a mock Si4732 radio implementation.
+ESP32-C3 BLE radio firmware using a Si4732 with analog audio output.
+
+## Radio hardware
+
+- I2C uses SDA=GPIO7, SCL=GPIO6, address `0x63` (SEN high), and 100 kHz clocking.
+- RST is GPIO10, active low with an external pull-down. The driver holds the pad high
+  while powered and low while off/reset. While RST is driven high, that pull-down draws
+  `Vdd/R` continuously; the resistance and therefore the current are board-dependent and
+  are not specified here.
+- INT is GPIO1. With GPO2 output enabled it is push-pull, high while idle, with falling
+  low pulses of at least 1 us for STC/RDS events. GPIO interrupts use the falling edge.
+  The pulse cannot reliably wake the ESP32-C3 from light sleep, so INT is not configured
+  as a wake source. A 3 KiB forwarder task converts ISR notifications into radio-thread
+  messages; status checks after commands and thread wakes plus a 100 ms STC watchdog
+  cover lost edges.
+- The Si4732 uses its 32.768 kHz crystal (`XOSCEN=1`) and analog output (`OPMODE=0x05`).
+  Its AM/SW/LW command range is 149-23000 kHz; commands outside that range are not sent.
+
+The default build uses the hardware driver. Build with `--features stub-radio` for the
+mock radio; that build does not access the Si4732 or drive RST/INT.
 
 ## BLE control
 
@@ -20,7 +39,7 @@ range by the radio implementation.
 | 4   | `band`      | u8      | read/write/notify                        | Band-table index. Switching restores that band's remembered frequency, step, and mode.                                                                                                                                                                    |
 | 5   | `power`     | u8      | read/write/notify                        | 0 = radio chip off, 1 = radio chip on. The ESP32 and BLE stay running in both states; power-on restores the retained radio state.                                                                                                                         |
 | 6   | `status`    | 3 bytes | read/notify                              | RSSI u8, SNR u8, stereo u8. Notified about once per second while powered and subscribed, and after tuning or band changes.                                                                                                                                |
-| 7   | `rds`       | UTF-8   | read/notify                              | RDS text; the mock provides a frequency-derived PS name on FM stations.                                                                                                                                                                                   |
+| 7   | `rds`       | UTF-8   | read/notify                              | Debounced RDS PS name from FM group 0A/0B reception; cleared on retune and band changes. ASCII-safe and at most 64 bytes.                                                                                                                                 |
 | 8   | `mode`      | u8      | read/write/notify                        | 0 = FM, 1 = AM, 2 = LSB, 3 = USB. FM is valid only on band 0; other modes require another band. LSB/USB require `SSB_ENABLED`.                                                                                                                            |
 | 9   | `step`      | u16     | read/write/notify                        | Tuning step in kHz. FM: 50, 100, 200. AM/SSB: 1, 5, 9, 10. Changing step re-snaps frequency.                                                                                                                                                              |
 | 10  | `mute`      | u8      | read/write/notify                        | 0 = unmuted, 1 = muted. Does not change the stored volume.                                                                                                                                                                                                |
@@ -85,8 +104,8 @@ scan responses, reducing disconnected current at the cost of slower discovery.
 Band 0 defaults to 98800 kHz. Other bands default to their midpoint snapped to the
 step grid. While `SSB_ENABLED` is false, bands 18-26 effectively default to AM.
 
-Each band remembers frequency, step, and mode. Band memory, last band, and volume
-are persisted through NVS with a 10-second debounce.
+Each band remembers frequency, step, and mode. Band memory, last band, volume, and
+`rx_config` are persisted through NVS with a 10-second debounce.
 
 ## Inputs
 
@@ -127,13 +146,15 @@ adapts between 15-30 ms while active and 100-150 ms after 5 seconds idle, subjec
 the central accepting each request.
 
 The BLE notifier waits for state-change events rather than polling. The radio
-thread blocks when idle and runs its 1 Hz status update only while the radio is
-powered and a client is subscribed to `status`. Powering off mutes the mock chip,
-cancels seek, clears status, and stops status updates without changing the saved
-band, frequency, step, mode, volume, mute, or receiver configuration. Powering on
-restores that state. `AUDIO_SEL` is GPIO-held across sleep and is unheld only long
-enough to change the headphone/speaker selection. Release builds reduce application
-logging to warnings and errors after initialization.
+thread blocks when idle and runs its 1 Hz RSQ update only while the radio is
+powered and a client is subscribed to `status`. STC and RDS use INT; there is no RDS
+polling timer. Seek progress is read every 100 ms, with the same interval serving as
+the STC lost-edge watchdog. Powering off mutes the chip, cancels seek, issues
+POWER_DOWN, drives RST low, disarms INT, clears status/RDS, and stops status updates
+without changing the saved band, frequency, step, mode, volume, mute, or receiver
+configuration. Powering on repeats reset/POWER_UP and restores all retained state.
+`AUDIO_SEL` and RST are GPIO-held across sleep and unheld only to change level.
+Release builds reduce application logging to warnings and errors after initialization.
 
 The default `sdkconfig.defaults` enables `CONFIG_PM_ENABLE`,
 `CONFIG_FREERTOS_USE_TICKLESS_IDLE`, `CONFIG_BT_CTRL_MODEM_SLEEP`,
@@ -163,8 +184,10 @@ CONFIG_RTC_CLK_SRC_EXT_CRYS=y
 ```
 
 The crystal connects to `XTAL_32K_P`/GPIO0 and `XTAL_32K_N`/GPIO1. The current
-pinout uses GPIO0 for headphone detection and reserves GPIO1 for radio interrupt,
-so those functions must be moved before selecting this option. At BLE init the
+pinout uses GPIO0 for headphone detection and GPIO1 for radio INT, so those functions
+must be moved before selecting this option. This ESP32 crystal is separate from the
+Si4732 crystal; radio INT cannot wake light sleep and is never armed as a wake source.
+At BLE init the
 firmware logs the actual source as `BLE sleep clock: ...`. If the external crystal
 is selected but not detected, it logs a warning because ESP-IDF falls back to the
 main XTAL.
@@ -196,6 +219,19 @@ current must be measured separately. The current-measurement checklist is:
 
 If USB becomes unavailable during development, hold GPIO9/BOOT, reset the board,
 and flash while BOOT is held. Release BOOT and reset again to run the new firmware.
+
+## Hardware test checklist
+
+- Tune 98.8 MHz over BLE; check audio, volume/mute, RSQ, and RDS PS reception.
+- Tune AM/SW, exercise hardware seek/cancel and live frequency updates, then change
+  bandwidth, AGC/attenuation, and soft mute. Reboot after 10 seconds and verify that
+  band memory, volume, and `rx_config` are restored.
+- Leave audio idle for at least two minutes in light sleep; audio and RST-high must
+  persist. Issue a tuning/volume command after idle to verify I2C operation after sleep.
+- Power off during seek: verify mute, RST low, cleared status/RDS, and stopped polling.
+  Power on and verify all retained state and audio return.
+- Measure current with a battery or power-only USB supply, including the RST pull-down
+  current `Vdd/R` while powered; no application PM locks should be held while idle.
 
 ## Checks
 

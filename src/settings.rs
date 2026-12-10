@@ -3,13 +3,14 @@ use esp_idf_svc::{
     sys::EspError,
 };
 
-use crate::state::{BandMemory, Mode, BAND_COUNT};
+use crate::state::{BandMemory, Mode, RxConfig, BAND_COUNT};
 
 const NAMESPACE: &str = "radio";
 const BLE_ENABLED_KEY: &str = "ble_enabled";
 const HEADPHONE_VOLUME_KEY: &str = "headphone_vol";
 const SPEAKER_VOLUME_KEY: &str = "speaker_vol";
 const BAND_STATE_KEY: &str = "band_state";
+const RX_CONFIG_KEY: &str = "rx_config";
 const BAND_MEMORY_BYTES: usize = 8;
 const BAND_STATE_BYTES: usize = 1 + BAND_COUNT * BAND_MEMORY_BYTES;
 
@@ -20,6 +21,7 @@ pub struct Settings {
     pub speaker_volume: u8,
     pub last_band: u8,
     pub band_memory: [Option<BandMemory>; BAND_COUNT],
+    pub rx_config: RxConfig,
 }
 
 impl Settings {
@@ -35,6 +37,14 @@ impl Settings {
                 .and_then(decode_band_state)
                 .unwrap_or((0, [None; BAND_COUNT]))
         };
+        let rx_config = {
+            let mut bytes = [0; 4];
+            nvs.get_blob(RX_CONFIG_KEY, &mut bytes)
+                .ok()
+                .flatten()
+                .and_then(decode_rx_config)
+                .unwrap_or_default()
+        };
 
         log::info!(
             "NVS read: BLE={ble_enabled}, headphone volume={headphone_volume}, speaker volume={speaker_volume}, band={last_band}"
@@ -47,6 +57,7 @@ impl Settings {
             speaker_volume,
             last_band,
             band_memory,
+            rx_config,
         })
     }
 
@@ -82,6 +93,15 @@ impl Settings {
             self.headphone_volume,
             self.speaker_volume
         );
+        Ok(())
+    }
+
+    pub fn set_rx_config(&mut self, config: RxConfig) -> Result<(), EspError> {
+        let config = config.clamped();
+        self.nvs
+            .set_blob(RX_CONFIG_KEY, &encode_rx_config(config))?;
+        self.rx_config = config;
+        log::info!("NVS write: rx_config");
         Ok(())
     }
 
@@ -141,6 +161,28 @@ fn decode_band_state(bytes: &[u8]) -> Option<(u8, [Option<BandMemory>; BAND_COUN
     Some((bytes[0], memory))
 }
 
+fn encode_rx_config(config: RxConfig) -> [u8; 4] {
+    [
+        config.bandwidth,
+        config.agc,
+        config.attenuation,
+        config.softmute,
+    ]
+}
+
+fn decode_rx_config(bytes: &[u8]) -> Option<RxConfig> {
+    let [bandwidth, agc, attenuation, softmute] = bytes.try_into().ok()?;
+    Some(
+        RxConfig {
+            bandwidth,
+            agc,
+            attenuation,
+            softmute,
+        }
+        .clamped(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +198,23 @@ mod tests {
         let bytes = encode_band_state(3, &memory);
         assert_eq!(decode_band_state(&bytes), Some((3, memory)));
         assert!(decode_band_state(&bytes[..10]).is_none());
+    }
+
+    #[test]
+    fn rx_config_round_trips() {
+        let config = RxConfig {
+            bandwidth: 5,
+            agc: 0,
+            attenuation: 12,
+            softmute: 4,
+        };
+        assert_eq!(decode_rx_config(&encode_rx_config(config)), Some(config));
+    }
+
+    #[test]
+    fn rx_config_rejects_bad_lengths() {
+        assert_eq!(decode_rx_config(&[]), None);
+        assert_eq!(decode_rx_config(&[0; 3]), None);
+        assert_eq!(decode_rx_config(&[0; 5]), None);
     }
 }

@@ -80,6 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let volume = settings.volume(headphones);
     let mut initial_state = RadioState {
         volume,
+        rx_config: settings.rx_config,
         ..RadioState::default()
     };
     initial_state.restore(settings.last_band, settings.band_memory);

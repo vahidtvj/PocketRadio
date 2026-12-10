@@ -13,7 +13,7 @@ use crate::{
     ble,
     settings::Settings,
     state::{
-        coalesce_commands, should_poll_status, BandMemory, Cmd, CmdSender, SharedState,
+        coalesce_commands, should_poll_status, BandMemory, Cmd, CmdSender, RxConfig, SharedState,
         SharedStateEvents, BAND_COUNT, VOLUME_MAX,
     },
 };
@@ -244,6 +244,7 @@ const SEEK_INTERVAL: Duration = Duration::from_millis(100);
 struct PendingSave {
     band: u8,
     band_memory: [Option<BandMemory>; BAND_COUNT],
+    rx_config: RxConfig,
     changed_at: Instant,
 }
 
@@ -324,7 +325,8 @@ fn run<R: Radio>(
                         cmd @ (Cmd::SetFreq(_)
                         | Cmd::SetBand(_)
                         | Cmd::SetMode(_)
-                        | Cmd::SetStep(_)) => {
+                        | Cmd::SetStep(_)
+                        | Cmd::SetRxConfig(_)) => {
                             log::debug!("processing {cmd:?}");
                             radio.apply(cmd);
                             queue_save(&state, &settings, headphones, &mut pending_save);
@@ -376,6 +378,7 @@ fn queue_save(
     *pending = Some(PendingSave {
         band: state.band,
         band_memory: state.band_memory,
+        rx_config: state.rx_config,
         changed_at: Instant::now(),
     });
 }
@@ -399,6 +402,9 @@ fn flush_save(settings: &Arc<Mutex<Settings>>, pending: &mut Option<PendingSave>
     }
     if let Err(err) = settings.set_band_state(pending.band, &pending.band_memory) {
         log::error!("failed to persist band state: {err}");
+    }
+    if let Err(err) = settings.set_rx_config(pending.rx_config) {
+        log::error!("failed to persist rx_config: {err}");
     }
 }
 
