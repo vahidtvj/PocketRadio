@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+commit=123eccc730dc03c0ccc28526cbea6e305da7d2fc
+url="https://raw.githubusercontent.com/pu2clr/SI4735/$commit/src/patch_full.h"
+output="$root/vendor/patches/ssb-full.bin"
+header=$(mktemp)
+binary=$(mktemp)
+trap 'rm -f "$header" "$binary"' EXIT HUP INT TERM
+
+mkdir -p "$root/vendor/patches"
+curl -fsSL "$url" -o "$header"
+python3 -c '
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+body = text[text.index("{"):text.index("}")]
+data = bytes(int(value, 16) for value in re.findall(r"0x([0-9a-fA-F]{2})", body))
+assert len(data) == 15832, f"unexpected patch length: {len(data)}"
+assert all(data[offset] in (0x15, 0x16) for offset in range(0, len(data), 8)), "invalid patch chunk"
+pathlib.Path(sys.argv[2]).write_bytes(data)
+' "$header" "$binary"
+mv "$binary" "$output"
+printf 'Wrote %s bytes to %s\n' "$(wc -c < "$output")" "$output"

@@ -25,6 +25,7 @@ esp-idf-svc = { git = "https://github.com/esp-rs/esp-idf.git" }
 [features]
 no-light-sleep = []
 stub-radio = []
+ssb-patch = []
 
 [dependencies]
 # Newer libc releases are incompatible with the ESP-IDF stat layout expected by nightly std.

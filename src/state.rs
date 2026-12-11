@@ -573,6 +573,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "ssb-patch"))]
+    fn saved_ssb_memory_falls_back_without_losing_tuning() {
+        let saved = BandMemory {
+            freq_khz: 14_200,
+            step_khz: 1,
+            mode: Mode::Usb,
+        }
+        .sanitized_for(22);
+        assert_eq!(
+            saved,
+            BandMemory {
+                freq_khz: 14_200,
+                step_khz: 1,
+                mode: Mode::Am,
+            }
+        );
+    }
+
+    #[test]
     fn queued_tuning_commands_keep_only_the_newest_values() {
         let (sender, receiver) = std::sync::mpsc::channel();
         sender.send(Cmd::SetFreq(98_800)).unwrap();

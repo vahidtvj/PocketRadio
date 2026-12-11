@@ -21,6 +21,19 @@ ESP32-C3 BLE radio firmware using a Si4732 with analog audio output.
 The default build uses the hardware driver. Build with `--features stub-radio` for the
 mock radio; that build does not access the Si4732 or drive RST/INT.
 
+### SSB patch packaging
+
+The optional full SSBRX patch is Silicon Labs/Skyworks firmware distributed by Vadim
+Afonkin and adapted by PU2CLR. It is not MIT-licensed, is not covered by this project's
+license, and PU2CLR requests that it not be used commercially. The patch is never
+committed; `vendor/patches/` is ignored.
+
+Run `scripts/fetch-ssb-patch` to download the pinned PU2CLR header and convert it to
+`vendor/patches/ssb-full.bin` (requires `curl` and `python3`). Then build with
+`cargo build --release --features ssb-patch`. Enabling the feature without first fetching
+the binary fails with a build-script error. Default and CI builds omit the patch and keep
+SSB capability disabled.
+
 ## BLE control
 
 The device advertises with the name prefix `POCKETRADIO` and service UUID

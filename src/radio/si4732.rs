@@ -21,6 +21,10 @@ const I2C_TRACE: bool = true;
 const RADIO_INT_ENABLED: bool = true;
 const FM_DEEMPHASIS: u16 = 1; // 50 us (AN332 property 0x1100)
 
+#[cfg(feature = "ssb-patch")]
+#[used]
+static SSB_PATCH: &[u8] = include_bytes!("../../vendor/patches/ssb-full.bin");
+
 const STATUS_CTS: u8 = 0x80;
 const STATUS_ERR: u8 = 0x40;
 const STATUS_STCINT: u8 = 0x01;
