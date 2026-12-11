@@ -3,6 +3,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 commit=123eccc730dc03c0ccc28526cbea6e305da7d2fc
+sha256=343076b9e4726056e8db469834f2610e5683095bf19b41674eb5d5bf0fa3dc9f
 url="https://raw.githubusercontent.com/pu2clr/SI4735/$commit/src/patch_full.h"
 output="$root/vendor/patches/ssb-full.bin"
 header=$(mktemp)
@@ -20,5 +21,6 @@ assert len(data) == 15832, f"unexpected patch length: {len(data)}"
 assert all(data[offset] in (0x15, 0x16) for offset in range(0, len(data), 8)), "invalid patch chunk"
 pathlib.Path(sys.argv[2]).write_bytes(data)
 ' "$header" "$binary"
+printf '%s  %s\n' "$sha256" "$binary" | sha256sum -c -
 mv "$binary" "$output"
 printf 'Wrote %s bytes to %s\n' "$(wc -c < "$output")" "$output"

@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     log::set_max_level(log::LevelFilter::Debug);
     logger
         .filter()
-        .set_target_level("pocket_radio::radio::si4732", log::LevelFilter::Debug)?;
+        .set_target_level("pocket_radio::radio::si4732", log::LevelFilter::Info)?;
     logger
         .filter()
         .set_target_level("pocket_radio::settings", log::LevelFilter::Off)?;
@@ -97,7 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &I2cConfig::new().baudrate(Hertz(pinout::RADIO_I2C_BAUDRATE_HZ)),
         )?;
         radio::Hardware {
-            i2c,
+            i2c: radio::RadioI2c::new(i2c),
             reset: PinDriver::output(peripherals.pins.gpio10)?,
             interrupt: PinDriver::input(peripherals.pins.gpio1, Pull::Floating)?,
         }

@@ -5,6 +5,7 @@ ESP32-C3 BLE radio firmware using a Si4732 with analog audio output.
 ## Radio hardware
 
 - I2C uses SDA=GPIO7, SCL=GPIO6, address `0x63` (SEN high), and 100 kHz clocking.
+  Patch loading temporarily uses 400 kHz and restores 100 kHz afterward, including errors.
 - RST is GPIO10, active low with an external pull-down. The driver holds the pad high
   while powered and low while off/reset. While RST is driven high, that pull-down draws
   `Vdd/R` continuously; the resistance and therefore the current are board-dependent and
@@ -29,7 +30,8 @@ license, and PU2CLR requests that it not be used commercially. The patch is neve
 committed; `vendor/patches/` is ignored.
 
 Run `scripts/fetch-ssb-patch` to download the pinned PU2CLR header and convert it to
-`vendor/patches/ssb-full.bin` (requires `curl` and `python3`). Then build with
+`vendor/patches/ssb-full.bin` (requires `curl`, `python3`, and `sha256sum`; the binary
+hash is pinned and verified). Then build with
 `cargo build --release --features ssb-patch`. Enabling the feature without first fetching
 the binary fails with a build-script error. Default and CI builds omit the patch and keep
 SSB capability disabled.
@@ -45,20 +47,21 @@ All multi-byte values are little-endian. **All frequencies are kHz**, including 
 (98.8 MHz is `98800`). **BLE volume is 0-100** and is mapped to the Si4732's 0-63
 range by the radio implementation.
 
-| id  | Name        | Length  | Access                                   | Meaning                                                                                                                                                                                                                                                   |
-| --- | ----------- | ------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 2   | `freq`      | u32     | read/write/write-without-response/notify | Current frequency in kHz. Writes are clamped to the active band and snapped to its step grid.                                                                                                                                                             |
-| 3   | `volume`    | u8      | read/write/write-without-response/notify | Volume 0-100.                                                                                                                                                                                                                                             |
-| 4   | `band`      | u8      | read/write/notify                        | Band-table index. Switching restores that band's remembered frequency, step, and mode.                                                                                                                                                                    |
-| 5   | `power`     | u8      | read/write/notify                        | 0 = radio chip off, 1 = radio chip on. The ESP32 and BLE stay running in both states; power-on restores the retained radio state.                                                                                                                         |
-| 6   | `status`    | 3 bytes | read/notify                              | RSSI u8, SNR u8, stereo u8. Notified about once per second while powered and subscribed, and after tuning or band changes.                                                                                                                                |
-| 7   | `rds`       | UTF-8   | read/notify                              | Debounced RDS PS name from FM group 0A/0B reception; cleared on retune and band changes. ASCII-safe and at most 64 bytes.                                                                                                                                 |
-| 8   | `mode`      | u8      | read/write/notify                        | 0 = FM, 1 = AM, 2 = LSB, 3 = USB. FM is valid only on band 0; other modes require another band. LSB/USB require `SSB_ENABLED`.                                                                                                                            |
-| 9   | `step`      | u16     | read/write/notify                        | Tuning step in kHz. FM: 50, 100, 200. AM/SSB: 1, 5, 9, 10. Changing step re-snaps frequency.                                                                                                                                                              |
-| 10  | `mute`      | u8      | read/write/notify                        | 0 = unmuted, 1 = muted. Does not change the stored volume.                                                                                                                                                                                                |
-| 11  | `seek`      | i8      | read/write/notify                        | Write 1 = up, -1 = down, 0 = stop. Value reports the current direction. Seek wraps within the band and is unavailable in LSB/USB.                                                                                                                         |
-| 12  | `rx_config` | 4 bytes | read/write/notify                        | Bandwidth index u8 (clamped to 0-6), AGC u8 (0-1), attenuation u8 (0-37), soft mute u8 (0-32). Bandwidth indices select 6, 4, 3, 2, 1, 1.8, 2.5 kHz in Si4732 order. Attenuation applies only with AGC off; AM bandwidth is stored but not applied in FM. |
-| 13  | `caps`      | u8      | read                                     | Bit 0 mirrors `SSB_ENABLED`; reserved bits are zero.                                                                                                                                                                                                      |
+| id  | Name        | Length  | Access                                   | Meaning                                                                                                                                                                                                                                                                                                                   |
+| --- | ----------- | ------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2   | `freq`      | u32     | read/write/write-without-response/notify | Current frequency in kHz. Writes are clamped to the active band and snapped to its step grid.                                                                                                                                                                                                                             |
+| 3   | `volume`    | u8      | read/write/write-without-response/notify | Volume 0-100.                                                                                                                                                                                                                                                                                                             |
+| 4   | `band`      | u8      | read/write/notify                        | Band-table index. Switching restores that band's remembered frequency, step, and mode.                                                                                                                                                                                                                                    |
+| 5   | `power`     | u8      | read/write/notify                        | 0 = radio chip off, 1 = radio chip on. The ESP32 and BLE stay running in both states; power-on restores the retained radio state.                                                                                                                                                                                         |
+| 6   | `status`    | 3 bytes | read/notify                              | RSSI u8, SNR u8, stereo u8. Notified about once per second while powered and subscribed, and after tuning or band changes.                                                                                                                                                                                                |
+| 7   | `rds`       | UTF-8   | read/notify                              | Debounced RDS PS name from FM group 0A/0B reception; cleared on retune and band changes. ASCII-safe and at most 64 bytes.                                                                                                                                                                                                 |
+| 8   | `mode`      | u8      | read/write/notify                        | 0 = FM, 1 = AM, 2 = LSB, 3 = USB. FM is valid only on band 0; other modes require another band. LSB/USB require the `ssb-patch` feature and a verified patch.                                                                                                                                                             |
+| 9   | `step`      | u16     | read/write/notify                        | Tuning step in kHz. FM: 50, 100, 200. AM/SSB: 1, 5, 9, 10. Changing step re-snaps frequency.                                                                                                                                                                                                                              |
+| 10  | `mute`      | u8      | read/write/notify                        | 0 = unmuted, 1 = muted. Does not change the stored volume.                                                                                                                                                                                                                                                                |
+| 11  | `seek`      | i8      | read/write/notify                        | Write 1 = up, -1 = down, 0 = stop. Value reports the current direction. Seek wraps within the band and is unavailable in LSB/USB.                                                                                                                                                                                         |
+| 12  | `rx_config` | 4 bytes | read/write/notify                        | Bandwidth index u8, AGC u8 (0-1), attenuation u8 (0-37), soft mute u8 (0-32). AM indices 0-6 select 6, 4, 3, 2, 1, 1.8, 2.5 kHz; SSB indices 0-5 select 1.2, 2.2, 3.0, 4.0 kHz LP, 500 Hz CW, 1 kHz CW. SSB clamps bandwidth to 0-5. Attenuation applies only with AGC off; AM bandwidth is stored but not applied in FM. |
+| 13  | `caps`      | u8      | read                                     | Bit 0 reports SSB support. In an `ssb-patch` build it is optimistically set from boot and cleared only after a failed revision check or patch load; it resets at the next power cycle. Default builds keep it clear. Reserved bits are zero.                                                                              |
+| 14  | `bfo`       | i16 LE  | read/write/notify                        | SSB oscillator offset in Hz, valid -16383 to 16383. Values are clamped to that range. Writes outside LSB/USB are rejected. Persisted per band.                                                                                                                                                                            |
 
 Every writable characteristic also supports read and notify. Notifications contain
 actual state after clamping, snapping, band restoration, and seek updates. Invalid
@@ -115,10 +118,15 @@ scan responses, reducing disconnected current at the cost of slower discovery.
 | 27    | CB   | 25000   | 28000   | AM                    | 10               |
 
 Band 0 defaults to 98800 kHz. Other bands default to their midpoint snapped to the
-step grid. While `SSB_ENABLED` is false, bands 18-26 effectively default to AM.
+step grid. Without the `ssb-patch` feature, bands 18-26 effectively default to AM.
+With the feature, entering LSB/USB loads the patch; switching LSB to USB or back
+retunes without reloading it. Hardware seek is unavailable in SSB.
 
-Each band remembers frequency, step, and mode. Band memory, last band, volume, and
-`rx_config` are persisted through NVS with a 10-second debounce.
+Each band remembers frequency, step, mode, and BFO offset. Band memory, last band,
+volume, and `rx_config` are persisted through NVS with a 10-second debounce. The
+versioned band-state layout migrates the previous layout with BFO = 0. Without the
+`ssb-patch` feature, saved LSB/USB modes sanitise to AM while preserving frequency,
+step, BFO, and all other band fields.
 
 ## Inputs
 
@@ -239,6 +247,13 @@ and flash while BOOT is held. Release BOOT and reset again to run the new firmwa
 - Tune AM/SW, exercise hardware seek/cancel and live frequency updates, then change
   bandwidth, AGC/attenuation, and soft mute. Reboot after 10 seconds and verify that
   band memory, volume, and `rx_config` are restored.
+- Enter LSB and USB bands and verify the patch loads, GET_REV reports patch ID
+  `0x9D29`, and capability bit 0 becomes 1. Verify FM/AM to SSB loads the patch,
+  LSB to USB and USB to LSB do not reload it, and FM to AM timing is unchanged.
+- Verify SSB frequency/status, RSSI/SNR, absence of stereo/RDS, all bandwidth
+  indices 0-5, AVC on/off, attenuation, soft mute, and the audible sideband.
+- Verify BFO at positive and negative values, out-of-range clamping, and per-band
+  persistence across reboot. Verify seek is rejected in SSB.
 - Leave audio idle for at least two minutes in light sleep; audio and RST-high must
   persist. Issue a tuning/volume command after idle to verify I2C operation after sleep.
 - Power off during seek: verify mute, RST low, cleared status/RDS, and stopped polling.

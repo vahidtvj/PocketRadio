@@ -14,7 +14,7 @@ use esp32_nimble::{
 use super::SharedConnectionState;
 use crate::state::{
     valid_band, valid_mode, valid_step, Cmd, CmdSender, Mode, RadioState, RxConfig, SharedState,
-    SharedStateEvents, SSB_ENABLED, VOLUME_MAX,
+    SharedStateEvents, VOLUME_MAX,
 };
 
 pub const SERVICE_UUID: BleUuid = uuid128!("7a4f0001-2ef3-4f35-9c2d-67f0eb13ab01");
@@ -30,6 +30,7 @@ pub const MUTE_UUID: BleUuid = uuid128!("7a4f000a-2ef3-4f35-9c2d-67f0eb13ab01");
 pub const SEEK_UUID: BleUuid = uuid128!("7a4f000b-2ef3-4f35-9c2d-67f0eb13ab01");
 pub const RX_CONFIG_UUID: BleUuid = uuid128!("7a4f000c-2ef3-4f35-9c2d-67f0eb13ab01");
 pub const CAPS_UUID: BleUuid = uuid128!("7a4f000d-2ef3-4f35-9c2d-67f0eb13ab01");
+pub const BFO_UUID: BleUuid = uuid128!("7a4f000e-2ef3-4f35-9c2d-67f0eb13ab01");
 
 const INVALID_LENGTH: u8 = esp_idf_svc::sys::BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN as u8;
 const INVALID_VALUE: u8 = esp_idf_svc::sys::BLE_ATT_ERR_VALUE_NOT_ALLOWED as u8;
@@ -73,6 +74,7 @@ pub struct RadioGatt {
     seek: Characteristic,
     rx_config: Characteristic,
     caps: Characteristic,
+    bfo: Characteristic,
 }
 
 impl RadioGatt {
@@ -104,6 +106,7 @@ impl RadioGatt {
         let seek = service.create_characteristic(SEEK_UUID, read_write_notify);
         let rx_config = service.create_characteristic(RX_CONFIG_UUID, read_write_notify);
         let caps = service.create_characteristic(CAPS_UUID, NimbleProperties::READ);
+        let bfo = service.create_characteristic(BFO_UUID, read_write_notify);
 
         add_descriptors(&freq, b"Frequency", Some(ChrFormat::Uint32));
         add_descriptors(&volume, b"Volume", Some(ChrFormat::Uint8));
@@ -117,6 +120,7 @@ impl RadioGatt {
         add_descriptors(&seek, b"Seek", None);
         add_descriptors(&rx_config, b"RX Config", None);
         add_descriptors(&caps, b"Capabilities", Some(ChrFormat::Uint8));
+        add_descriptors(&bfo, b"BFO", None);
 
         let status_commands = commands.clone();
         status.lock().on_subscribe(move |_, desc, subscription| {
@@ -284,7 +288,7 @@ impl RadioGatt {
         let seek_commands = commands.clone();
         let seek_events = events.clone();
         let seek_connections = connections.clone();
-        let seek_state = state;
+        let seek_state = state.clone();
         seek.lock().on_write(move |args| {
             let Some(direction) = exact_i8(args) else {
                 return;
@@ -308,7 +312,9 @@ impl RadioGatt {
             );
         });
 
-        let rx_config_commands = commands;
+        let rx_config_commands = commands.clone();
+        let rx_config_events = events.clone();
+        let rx_config_connections = connections.clone();
         rx_config.lock().on_write(move |args| {
             let Some(config) = exact_rx_config(args) else {
                 return;
@@ -316,9 +322,33 @@ impl RadioGatt {
             send_command(
                 args,
                 &rx_config_commands,
-                &events,
-                &connections,
+                &rx_config_events,
+                &rx_config_connections,
                 Cmd::SetRxConfig(config),
+            );
+        });
+
+        let bfo_commands = commands.clone();
+        let bfo_events = events.clone();
+        let bfo_connections = connections.clone();
+        let bfo_state = state.clone();
+        bfo.lock().on_write(move |args| {
+            let Some(value) = exact_i16(args) else {
+                return;
+            };
+            if !bfo_state.lock().unwrap().mode.is_ssb() {
+                log::warn!("rejecting BFO write outside SSB mode");
+                args.reject_with_error_code(INVALID_VALUE);
+                return;
+            }
+            send_command(
+                args,
+                &bfo_commands,
+                &bfo_events,
+                &bfo_connections,
+                Cmd::SetBfo(
+                    value.clamp(crate::state::SSB_BFO_MIN_HZ, crate::state::SSB_BFO_MAX_HZ),
+                ),
             );
         });
 
@@ -335,6 +365,7 @@ impl RadioGatt {
             seek,
             rx_config,
             caps,
+            bfo,
         };
         gatt.set_initial(initial);
         gatt
@@ -377,6 +408,12 @@ impl RadioGatt {
         if previous.rx_config != current.rx_config {
             update(&self.rx_config, &rx_config_bytes(current.rx_config));
         }
+        if previous.ssb_available != current.ssb_available {
+            self.caps.lock().set_value(&[current.ssb_available as u8]);
+        }
+        if previous.bfo_hz != current.bfo_hz {
+            update(&self.bfo, &current.bfo_hz.to_le_bytes());
+        }
     }
 
     fn set_initial(&self, state: &RadioState) {
@@ -393,7 +430,8 @@ impl RadioGatt {
         self.rx_config
             .lock()
             .set_value(&rx_config_bytes(state.rx_config));
-        self.caps.lock().set_value(&[SSB_ENABLED as u8]);
+        self.caps.lock().set_value(&[state.ssb_available as u8]);
+        self.bfo.lock().set_value(&state.bfo_hz.to_le_bytes());
     }
 }
 
@@ -433,6 +471,17 @@ fn exact_i8(args: &mut OnWriteArgs) -> Option<i8> {
 fn exact_u16(args: &mut OnWriteArgs) -> Option<u16> {
     match args.recv_data() {
         [low, high] => Some(u16::from_le_bytes([*low, *high])),
+        data => {
+            log::warn!("rejecting {}-byte write, expected 2 bytes", data.len());
+            args.reject_with_error_code(INVALID_LENGTH);
+            None
+        }
+    }
+}
+
+fn exact_i16(args: &mut OnWriteArgs) -> Option<i16> {
+    match args.recv_data() {
+        [low, high] => Some(i16::from_le_bytes([*low, *high])),
         data => {
             log::warn!("rejecting {}-byte write, expected 2 bytes", data.len());
             args.reject_with_error_code(INVALID_LENGTH);

@@ -11,8 +11,11 @@ const HEADPHONE_VOLUME_KEY: &str = "headphone_vol";
 const SPEAKER_VOLUME_KEY: &str = "speaker_vol";
 const BAND_STATE_KEY: &str = "band_state";
 const RX_CONFIG_KEY: &str = "rx_config";
-const BAND_MEMORY_BYTES: usize = 8;
-const BAND_STATE_BYTES: usize = 1 + BAND_COUNT * BAND_MEMORY_BYTES;
+const BAND_MEMORY_BYTES: usize = 10;
+const BAND_STATE_VERSION: u8 = 2;
+const BAND_STATE_BYTES: usize = 2 + BAND_COUNT * BAND_MEMORY_BYTES;
+const LEGACY_BAND_MEMORY_BYTES: usize = 8;
+const LEGACY_BAND_STATE_BYTES: usize = 1 + BAND_COUNT * LEGACY_BAND_MEMORY_BYTES;
 
 pub struct Settings {
     nvs: EspDefaultNvs,
@@ -124,41 +127,70 @@ fn encode_band_state(
     memory: &[Option<BandMemory>; BAND_COUNT],
 ) -> [u8; BAND_STATE_BYTES] {
     let mut bytes = [0; BAND_STATE_BYTES];
-    bytes[0] = band;
+    bytes[0] = BAND_STATE_VERSION;
+    bytes[1] = band;
     for (index, memory) in memory.iter().enumerate() {
         let Some(memory) = memory else {
             continue;
         };
-        let offset = 1 + index * BAND_MEMORY_BYTES;
+        let offset = 2 + index * BAND_MEMORY_BYTES;
         bytes[offset] = 1;
         bytes[offset + 1..offset + 5].copy_from_slice(&memory.freq_khz.to_le_bytes());
         bytes[offset + 5..offset + 7].copy_from_slice(&memory.step_khz.to_le_bytes());
         bytes[offset + 7] = memory.mode as u8;
+        bytes[offset + 8..offset + 10].copy_from_slice(&memory.bfo_hz.to_le_bytes());
     }
     bytes
 }
 
 fn decode_band_state(bytes: &[u8]) -> Option<(u8, [Option<BandMemory>; BAND_COUNT])> {
     if bytes.len() != BAND_STATE_BYTES {
+        return decode_legacy_band_state(bytes);
+    }
+    if bytes[0] != BAND_STATE_VERSION {
         return None;
     }
+    let band = bytes[1];
 
     let mut memory = [None; BAND_COUNT];
     for (index, slot) in memory.iter_mut().enumerate() {
-        let offset = 1 + index * BAND_MEMORY_BYTES;
+        let offset = 2 + index * BAND_MEMORY_BYTES;
         if bytes[offset] == 0 {
             continue;
         }
         let freq_khz = u32::from_le_bytes(bytes[offset + 1..offset + 5].try_into().ok()?);
         let step_khz = u16::from_le_bytes(bytes[offset + 5..offset + 7].try_into().ok()?);
         let mode = Mode::try_from(bytes[offset + 7]).ok()?;
+        let bfo_hz = i16::from_le_bytes(bytes[offset + 8..offset + 10].try_into().ok()?);
         *slot = Some(BandMemory {
             freq_khz,
             step_khz,
             mode,
+            bfo_hz,
         });
     }
-    Some((bytes[0], memory))
+    Some((band, memory))
+}
+
+fn decode_legacy_band_state(bytes: &[u8]) -> Option<(u8, [Option<BandMemory>; BAND_COUNT])> {
+    if bytes.len() != LEGACY_BAND_STATE_BYTES {
+        return None;
+    }
+    let band = bytes[0];
+    let mut memory = [None; BAND_COUNT];
+    for (index, slot) in memory.iter_mut().enumerate() {
+        let offset = 1 + index * LEGACY_BAND_MEMORY_BYTES;
+        if bytes[offset] == 0 {
+            continue;
+        }
+        *slot = Some(BandMemory {
+            freq_khz: u32::from_le_bytes(bytes[offset + 1..offset + 5].try_into().ok()?),
+            step_khz: u16::from_le_bytes(bytes[offset + 5..offset + 7].try_into().ok()?),
+            mode: Mode::try_from(bytes[offset + 7]).ok()?,
+            bfo_hz: 0,
+        });
+    }
+    Some((band, memory))
 }
 
 fn encode_rx_config(config: RxConfig) -> [u8; 4] {
@@ -194,10 +226,28 @@ mod tests {
             freq_khz: 1_000,
             step_khz: 9,
             mode: Mode::Am,
+            bfo_hz: 250,
         });
         let bytes = encode_band_state(3, &memory);
         assert_eq!(decode_band_state(&bytes), Some((3, memory)));
         assert!(decode_band_state(&bytes[..10]).is_none());
+    }
+
+    #[test]
+    fn legacy_band_state_decodes_with_zero_bfo() {
+        let mut bytes = [0; LEGACY_BAND_STATE_BYTES];
+        bytes[0] = 3;
+        let offset = 1 + 3 * LEGACY_BAND_MEMORY_BYTES;
+        bytes[offset] = 1;
+        bytes[offset + 1..offset + 5].copy_from_slice(&1_000_u32.to_le_bytes());
+        bytes[offset + 5..offset + 7].copy_from_slice(&9_u16.to_le_bytes());
+        bytes[offset + 7] = Mode::Am as u8;
+
+        let (band, memory) = decode_band_state(&bytes).expect("legacy state should decode");
+        assert_eq!(band, 3);
+        assert_eq!(memory[3].unwrap().bfo_hz, 0);
+        assert_eq!(memory[3].unwrap().freq_khz, 1_000);
+        assert_eq!(memory[3].unwrap().step_khz, 9);
     }
 
     #[test]

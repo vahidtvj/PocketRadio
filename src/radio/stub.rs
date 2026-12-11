@@ -70,6 +70,7 @@ impl Radio for StubRadio {
                 state.freq_khz = memory.freq_khz;
                 state.step_khz = memory.step_khz;
                 state.mode = memory.mode;
+                state.bfo_hz = memory.bfo_hz;
                 state.band_memory[usize::from(band)] = Some(memory);
                 log::debug!(
                     "stub radio: set band to {} ({})",
@@ -143,6 +144,13 @@ impl Radio for StubRadio {
                 );
                 if state.mode == Mode::Fm {
                     log::debug!("stub radio: AM bandwidth stored but not applied in FM");
+                }
+            }
+            Cmd::SetBfo(bfo_hz) => {
+                if state.mode.is_ssb() {
+                    state.bfo_hz =
+                        bfo_hz.clamp(crate::state::SSB_BFO_MIN_HZ, crate::state::SSB_BFO_MAX_HZ);
+                    remember_band(&mut state);
                 }
             }
             Cmd::AdjustVolume(_)
@@ -248,10 +256,18 @@ impl StubRadio {
 }
 
 fn remember_band(state: &mut RadioState) {
+    let bfo_hz = if state.mode.is_ssb() {
+        state.bfo_hz
+    } else {
+        state.band_memory[usize::from(state.band)]
+            .map(|memory| memory.bfo_hz)
+            .unwrap_or(state.bfo_hz)
+    };
     state.band_memory[usize::from(state.band)] = Some(BandMemory {
         freq_khz: state.freq_khz,
         step_khz: state.step_khz,
         mode: state.mode,
+        bfo_hz,
     });
 }
 

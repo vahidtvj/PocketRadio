@@ -20,6 +20,8 @@ use crate::{
 #[cfg(feature = "stub-radio")]
 use stub::StubRadio;
 
+#[cfg(all(not(feature = "stub-radio"), feature = "ssb-patch"))]
+use esp_idf_svc::sys::{i2c_get_period, i2c_set_period};
 #[cfg(not(feature = "stub-radio"))]
 use esp_idf_svc::{
     hal::{
@@ -49,22 +51,61 @@ pub trait Radio {
 }
 
 #[cfg(not(feature = "stub-radio"))]
+pub struct RadioI2c {
+    driver: I2cDriver<'static>,
+    #[cfg(feature = "ssb-patch")]
+    normal_periods: Option<(i32, i32)>,
+}
+
+#[cfg(not(feature = "stub-radio"))]
+impl RadioI2c {
+    pub fn new(driver: I2cDriver<'static>) -> Self {
+        Self {
+            driver,
+            #[cfg(feature = "ssb-patch")]
+            normal_periods: None,
+        }
+    }
+}
+
+#[cfg(not(feature = "stub-radio"))]
 pub struct Hardware {
-    pub i2c: I2cDriver<'static>,
+    pub i2c: RadioI2c,
     pub reset: PinDriver<'static, Output>,
     pub interrupt: PinDriver<'static, Input>,
 }
 
 #[cfg(not(feature = "stub-radio"))]
-impl I2cBus for I2cDriver<'static> {
+impl I2cBus for RadioI2c {
     type Error = EspError;
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
-        I2cDriver::write(self, crate::pinout::RADIO_I2C_ADDRESS, bytes, 100)
+        self.driver
+            .write(crate::pinout::RADIO_I2C_ADDRESS, bytes, 100)
     }
 
     fn read(&mut self, buffer: &mut [u8]) -> Result<(), Self::Error> {
-        I2cDriver::read(self, crate::pinout::RADIO_I2C_ADDRESS, buffer, 100)
+        self.driver
+            .read(crate::pinout::RADIO_I2C_ADDRESS, buffer, 100)
+    }
+
+    #[cfg(feature = "ssb-patch")]
+    fn set_patch_speed(&mut self, fast: bool) -> Result<(), Self::Error> {
+        if fast && self.normal_periods.is_none() {
+            let mut high = 0;
+            let mut low = 0;
+            esp!(unsafe { i2c_get_period(0, &mut high, &mut low) })?;
+            self.normal_periods = Some((high, low));
+        }
+        let Some((high, low)) = self.normal_periods else {
+            return Ok(());
+        };
+        let (high, low) = if fast {
+            ((high / 4).max(1), (low / 4).max(1))
+        } else {
+            (high, low)
+        };
+        esp!(unsafe { i2c_set_period(0, high, low) })
     }
 }
 
@@ -326,7 +367,8 @@ fn run<R: Radio>(
                         | Cmd::SetBand(_)
                         | Cmd::SetMode(_)
                         | Cmd::SetStep(_)
-                        | Cmd::SetRxConfig(_)) => {
+                        | Cmd::SetRxConfig(_)
+                        | Cmd::SetBfo(_)) => {
                             log::debug!("processing {cmd:?}");
                             radio.apply(cmd);
                             queue_save(&state, &settings, headphones, &mut pending_save);

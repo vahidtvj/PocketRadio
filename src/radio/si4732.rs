@@ -54,6 +54,10 @@ const CMD_AM_SEEK_START: u8 = 0x41;
 const CMD_AM_TUNE_STATUS: u8 = 0x42;
 const CMD_AM_RSQ_STATUS: u8 = 0x43;
 const CMD_AM_AGC_OVERRIDE: u8 = 0x48;
+const CMD_SSB_TUNE_FREQ: u8 = 0x40;
+const CMD_SSB_TUNE_STATUS: u8 = 0x42;
+const CMD_SSB_RSQ_STATUS: u8 = 0x43;
+const CMD_SSB_AGC_OVERRIDE: u8 = 0x48;
 
 const PROP_GPO_IEN: u16 = 0x0001;
 const PROP_FM_DEEMPHASIS: u16 = 0x1100;
@@ -74,6 +78,12 @@ const PROP_AM_SEEK_FREQ_SPACING: u16 = 0x3402;
 const PROP_AM_SEEK_TUNE_SNR_THRESHOLD: u16 = 0x3403;
 const PROP_AM_SEEK_TUNE_RSSI_THRESHOLD: u16 = 0x3404;
 const PROP_RX_HARD_MUTE: u16 = 0x4001;
+const PROP_SSB_BFO: u16 = 0x0100;
+const PROP_SSB_MODE: u16 = 0x0101;
+const PROP_SSB_SOFT_MUTE_MAX_ATTENUATION: u16 = 0x3302;
+const PROP_SSB_SOFT_MUTE_SNR_THRESHOLD: u16 = 0x3303;
+const SSB_MIN_KHZ: u32 = 520;
+const SSB_MAX_KHZ: u32 = 30_000;
 
 pub trait I2cBus {
     type Error: Debug;
@@ -83,6 +93,10 @@ pub trait I2cBus {
     fn begin_command(&mut self, _command: u8) {}
     fn begin_cts_wait(&mut self) {}
     fn end_cts_wait(&mut self, _iterations: u32, _elapsed: Duration, _outcome: &str) {}
+    #[cfg(feature = "ssb-patch")]
+    fn set_patch_speed(&mut self, _fast: bool) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 pub struct TraceBus<B> {
@@ -112,7 +126,7 @@ impl<B: I2cBus> I2cBus for TraceBus<B> {
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
         let result = self.bus.write(bytes);
-        if I2C_TRACE {
+        if I2C_TRACE && !is_patch_command(self.command) {
             match &result {
                 Ok(()) => log::debug!(
                     "i2c {}ms {} write {:02x?}",
@@ -155,13 +169,18 @@ impl<B: I2cBus> I2cBus for TraceBus<B> {
         self.command = command;
     }
 
+    #[cfg(feature = "ssb-patch")]
+    fn set_patch_speed(&mut self, fast: bool) -> Result<(), Self::Error> {
+        self.bus.set_patch_speed(fast)
+    }
+
     fn begin_cts_wait(&mut self) {
         self.cts_polling = true;
     }
 
     fn end_cts_wait(&mut self, iterations: u32, elapsed: Duration, outcome: &str) {
         self.cts_polling = false;
-        if I2C_TRACE {
+        if I2C_TRACE && !is_patch_command(self.command) {
             log::debug!(
                 "i2c {}ms {} CTS wait {} iterations {}ms {outcome}",
                 self.timestamp(),
@@ -194,6 +213,10 @@ pub enum Error<BusError, ResetError> {
     StcTimeout,
     Chip,
     StatePoisoned,
+    #[cfg(feature = "ssb-patch")]
+    PatchRevision,
+    #[cfg(feature = "ssb-patch")]
+    PatchId,
 }
 
 struct Response {
@@ -311,6 +334,25 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
     }
 
     fn initialize(&mut self, state: &RadioState) -> Result<(), Error<B::Error, R::Error>> {
+        #[cfg(feature = "ssb-patch")]
+        if state.mode.is_ssb() {
+            if let Err(err) = self.initialize_inner(state) {
+                log::error!("SSB unavailable: {err:?}; reset and fall back to AM");
+                let mut shared = self.state.lock().map_err(|_| Error::StatePoisoned)?;
+                shared.ssb_available = false;
+                shared.ssb_failed = true;
+                shared.mode = Mode::Am;
+                remember_band(&mut shared);
+                let fallback = shared.clone();
+                drop(shared);
+                return self.initialize_inner(&fallback);
+            }
+            return Ok(());
+        }
+        self.initialize_inner(state)
+    }
+
+    fn initialize_inner(&mut self, state: &RadioState) -> Result<(), Error<B::Error, R::Error>> {
         self.tune_pending = false;
         self.seeking_hardware = false;
         self.interrupt.disarm();
@@ -329,27 +371,42 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         // AN332 section 7: allow the internal 1 MOhm bus-mode resistors to settle.
         thread::sleep(RESET_RELEASE_TIME);
 
+        #[cfg(feature = "ssb-patch")]
+        let power_up = if state.mode.is_ssb() {
+            self.query_library()?;
+            patch_power_up_command()
+        } else {
+            power_up_command(state.mode)
+        };
+        #[cfg(not(feature = "ssb-patch"))]
+        let power_up = power_up_command(state.mode);
         self.bus.begin_command(CMD_POWER_UP);
-        self.write_retry(&power_up_command(state.mode))?;
+        self.write_retry(&power_up)?;
         self.wait_cts()?;
         // AN332 POWER_UP: crystal RCLK needs 500 ms before the first tune.
         thread::sleep(CRYSTAL_START_TIME);
-        // TODO(patch)
+        #[cfg(feature = "ssb-patch")]
+        if state.mode.is_ssb() {
+            self.load_patch()?;
+        }
 
         let response = self.command(&[CMD_GET_REV], 8).inspect_err(|_| {
             if self.ever_initialized {
                 log::error!("Si4732 chip lost state: GET_REV failed during re-init");
             }
         })?;
-        log::info!(
-            "Si4732 part=0x{:02x} firmware={}.{} component={}.{} chiprev=0x{:02x}",
-            response.bytes[0],
-            response.bytes[1] as char,
-            response.bytes[2] as char,
-            response.bytes[5] as char,
-            response.bytes[6] as char,
-            response.bytes[7]
-        );
+        log::info!("Si4732 GET_REV {:02x?}", &response.bytes[..8]);
+        #[cfg(feature = "ssb-patch")]
+        if state.mode.is_ssb() {
+            if !compatible_patch_id(&response.bytes) {
+                return Err(Error::PatchId);
+            }
+            log::info!("SSB patch ID 0x9d29 verified");
+            let mut shared = self.state.lock().map_err(|_| Error::StatePoisoned)?;
+            if !shared.ssb_failed {
+                shared.ssb_available = true;
+            }
+        }
 
         self.set_property(
             PROP_GPO_IEN,
@@ -360,6 +417,9 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
             },
         )?;
         self.configure_band(state)?;
+        if state.mode.is_ssb() {
+            self.set_property(PROP_SSB_BFO, u16::from_le_bytes(state.bfo_hz.to_le_bytes()))?;
+        }
         self.set_property(PROP_RX_VOLUME, u16::from(volume_to_chip(state.volume)))?;
         self.set_property(PROP_RX_HARD_MUTE, u16::from(state.muted) * 3)?;
         self.apply_rx_config(state.rx_config)?;
@@ -372,6 +432,45 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         self.tune(state.mode, state.freq_khz)?;
         self.initialized = true;
         self.ever_initialized = true;
+        Ok(())
+    }
+
+    #[cfg(feature = "ssb-patch")]
+    fn query_library(&mut self) -> Result<(), Error<B::Error, R::Error>> {
+        let response = self.command(&query_library_command(), 7)?;
+        log::info!("Si4732 library revision {:02x?}", &response.bytes[..7]);
+        if !compatible_library(&response.bytes) {
+            return Err(Error::PatchRevision);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "ssb-patch")]
+    fn stream_patch(&mut self, patch: &[u8]) -> Result<(), Error<B::Error, R::Error>> {
+        for chunk in patch.chunks_exact(8) {
+            self.command(chunk, 0)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "ssb-patch")]
+    fn load_patch(&mut self) -> Result<(), Error<B::Error, R::Error>> {
+        let started = Instant::now();
+        let result = match self.bus.set_patch_speed(true) {
+            Ok(()) => self.stream_patch(SSB_PATCH),
+            Err(err) => Err(Error::Bus(err)),
+        };
+        let restore = self.bus.set_patch_speed(false).map_err(Error::Bus);
+        if let Err(err) = result {
+            log::error!(
+                "SSB patch load failed after {}ms",
+                started.elapsed().as_millis()
+            );
+            restore?;
+            return Err(err);
+        }
+        restore?;
+        log::info!("SSB patch loaded in {}ms", started.elapsed().as_millis());
         Ok(())
     }
 
@@ -404,10 +503,20 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
     }
 
     fn apply_rx_config(&mut self, config: RxConfig) -> Result<(), Error<B::Error, R::Error>> {
-        if self.active_mode != Mode::Am {
-            return Ok(());
+        match self.active_mode {
+            Mode::Fm => return Ok(()),
+            Mode::Am => self.set_property(PROP_AM_CHANNEL_FILTER, u16::from(config.bandwidth))?,
+            Mode::Lsb | Mode::Usb => {
+                self.set_property(PROP_SSB_MODE, ssb_mode_value(config))?;
+                self.set_property(
+                    PROP_SSB_SOFT_MUTE_MAX_ATTENUATION,
+                    u16::from(config.softmute),
+                )?;
+                self.set_property(PROP_SSB_SOFT_MUTE_SNR_THRESHOLD, 8)?;
+                self.command(&ssb_agc_override_command(config), 0)?;
+                return Ok(());
+            }
         }
-        self.set_property(PROP_AM_CHANNEL_FILTER, u16::from(config.bandwidth))?;
         self.command(&am_agc_override_command(config), 0)?;
         // The BLE range is deliberately limited to 0-32 dB; the chip's upper limit is unverified.
         self.set_property(
@@ -525,7 +634,13 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         match mode {
             Mode::Fm => self.command(&fm_tune_command(freq_khz), 0)?,
             Mode::Am => self.command(&am_tune_command(freq_khz), 0)?,
-            Mode::Lsb | Mode::Usb => return Ok(()),
+            Mode::Lsb | Mode::Usb => {
+                if !(SSB_MIN_KHZ..=SSB_MAX_KHZ).contains(&freq_khz) {
+                    log::warn!("Si4732 SSB frequency {freq_khz} kHz is outside 520-30000 kHz");
+                    return Ok(());
+                }
+                self.command(&ssb_tune_command(mode, freq_khz), 0)?
+            }
         };
         if RADIO_INT_ENABLED {
             self.tune_pending = true;
@@ -606,7 +721,7 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         match self.active_mode {
             Mode::Fm => self.command(&[CMD_FM_TUNE_STATUS, argument], 7),
             Mode::Am => self.command(&[CMD_AM_TUNE_STATUS, argument], 7),
-            Mode::Lsb | Mode::Usb => self.command(&[CMD_FM_TUNE_STATUS, argument], 7),
+            Mode::Lsb | Mode::Usb => self.command(&[CMD_SSB_TUNE_STATUS, argument], 7),
         }
     }
 
@@ -615,7 +730,7 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         let actual_freq = match self.active_mode {
             Mode::Fm => parse_fm_frequency(&response.bytes),
             Mode::Am => parse_am_frequency(&response.bytes),
-            Mode::Lsb | Mode::Usb => return Ok(()),
+            Mode::Lsb | Mode::Usb => parse_ssb_frequency(&response.bytes),
         };
         let mut state = self.state.lock().map_err(|_| Error::StatePoisoned)?;
         state.freq_khz = actual_freq;
@@ -629,7 +744,7 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         let actual_freq = match self.active_mode {
             Mode::Fm => parse_fm_frequency(&response.bytes),
             Mode::Am => parse_am_frequency(&response.bytes),
-            Mode::Lsb | Mode::Usb => return Ok(()),
+            Mode::Lsb | Mode::Usb => parse_ssb_frequency(&response.bytes),
         };
         let mut state = self.state.lock().map_err(|_| Error::StatePoisoned)?;
         state.freq_khz = actual_freq;
@@ -680,7 +795,17 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Si4732<B, R, I> {
         let response = match self.active_mode {
             Mode::Fm => self.command(&[CMD_FM_RSQ_STATUS, 1], 7)?,
             Mode::Am => self.command(&[CMD_AM_RSQ_STATUS, 1], 5)?,
-            Mode::Lsb | Mode::Usb => return Ok(()),
+            Mode::Lsb | Mode::Usb => {
+                let response = self.command(&[CMD_SSB_RSQ_STATUS, 1], 7)?;
+                let quality = parse_ssb_rsq(&response.bytes);
+                let mut state = self.state.lock().map_err(|_| Error::StatePoisoned)?;
+                state.rssi = quality.rssi;
+                state.snr = quality.snr;
+                state.stereo = false;
+                state.rds.clear();
+                state.status_generation = state.status_generation.wrapping_add(1);
+                return Ok(());
+            }
         };
         let quality = match self.active_mode {
             Mode::Fm => parse_fm_rsq(&response.bytes),
@@ -762,6 +887,7 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
                 state.freq_khz = memory.freq_khz;
                 state.step_khz = memory.step_khz;
                 state.mode = memory.mode;
+                state.bfo_hz = memory.bfo_hz;
                 state.band_memory[usize::from(band)] = Some(memory);
                 log::debug!(
                     "Si4732: set band to {} ({})",
@@ -775,6 +901,10 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
                 }
                 state.power = power;
                 state.seek = 0;
+                if power {
+                    state.ssb_failed = false;
+                    state.ssb_available = crate::state::SSB_ENABLED;
+                }
                 if !power {
                     state.status_generation = state.status_generation.wrapping_add(1);
                     clear_status(&mut state);
@@ -788,6 +918,10 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
                 state.rds.clear();
                 state.seek = 0;
                 state.mode = mode;
+                state.bfo_hz = state.band_memory[usize::from(state.band)]
+                    .map(|memory| memory.bfo_hz)
+                    .unwrap_or(state.bfo_hz)
+                    .clamp(crate::state::SSB_BFO_MIN_HZ, crate::state::SSB_BFO_MAX_HZ);
                 remember_band(&mut state);
             }
             Cmd::SetStep(step_khz) => {
@@ -815,6 +949,13 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
                 state.seek = direction;
             }
             Cmd::SetRxConfig(config) => state.rx_config = config.clamped(),
+            Cmd::SetBfo(bfo_hz) => {
+                if state.mode.is_ssb() {
+                    state.bfo_hz =
+                        bfo_hz.clamp(crate::state::SSB_BFO_MIN_HZ, crate::state::SSB_BFO_MAX_HZ);
+                    remember_band(&mut state);
+                }
+            }
             Cmd::AdjustVolume(_)
             | Cmd::SetHeadphonesDetected(_)
             | Cmd::SetBle(_)
@@ -824,8 +965,13 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
         let snapshot = state.clone();
         drop(state);
 
+        if self.active_mode.is_ssb() && snapshot.mode.is_ssb() {
+            self.active_mode = snapshot.mode;
+        }
         let was_initialized = self.initialized;
-        let function_changed = was_initialized && self.active_mode != snapshot.mode;
+        let function_changed = was_initialized
+            && self.active_mode != snapshot.mode
+            && !(self.active_mode.is_ssb() && snapshot.mode.is_ssb());
         let result = if !snapshot.power {
             self.power_down()
         } else {
@@ -854,6 +1000,10 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
                         self.set_property(PROP_RX_HARD_MUTE, u16::from(muted) * 3)
                     }
                     Cmd::SetRxConfig(config) => self.apply_rx_config(config),
+                    Cmd::SetBfo(bfo_hz) => {
+                        self.set_property(PROP_SSB_BFO, u16::from_le_bytes(bfo_hz.to_le_bytes()))?;
+                        self.tune(snapshot.mode, snapshot.freq_khz)
+                    }
                     Cmd::SetSeek(0) => Ok(()),
                     Cmd::SetSeek(direction) => self.start_seek(direction, &snapshot),
                     Cmd::SetStep(_) => {
@@ -920,6 +1070,10 @@ impl<B: I2cBus, R: ResetPin, I: InterruptPin> Radio for Si4732<B, R, I> {
     }
 }
 
+fn is_patch_command(command: u8) -> bool {
+    matches!(command, 0x15 | 0x16)
+}
+
 fn command_name(command: u8) -> &'static str {
     match command {
         CMD_POWER_UP => "POWER_UP",
@@ -939,6 +1093,30 @@ fn command_name(command: u8) -> &'static str {
         CMD_AM_AGC_OVERRIDE => "AM_AGC_OVERRIDE",
         _ => "UNKNOWN",
     }
+}
+
+#[cfg(feature = "ssb-patch")]
+fn compatible_library(response: &[u8]) -> bool {
+    response.len() >= 7
+        && response[0] == 0x20
+        && response[1..3] == *b"10"
+        && response[5] == b'A'
+        && response[6] == 0x0b
+}
+
+#[cfg(feature = "ssb-patch")]
+fn compatible_patch_id(response: &[u8]) -> bool {
+    response.len() >= 5 && response[3..5] == [0x9d, 0x29]
+}
+
+#[cfg(feature = "ssb-patch")]
+const fn query_library_command() -> [u8; 3] {
+    [CMD_POWER_UP, 0x1f, 0x05]
+}
+
+#[cfg(feature = "ssb-patch")]
+const fn patch_power_up_command() -> [u8; 3] {
+    [CMD_POWER_UP, 0x71, 0x05]
 }
 
 const fn power_up_command(mode: Mode) -> [u8; 3] {
@@ -983,6 +1161,43 @@ const fn seek_arguments(direction: i8) -> u8 {
         0x0c
     } else {
         0x04
+    }
+}
+
+fn ssb_tune_command(mode: Mode, freq_khz: u32) -> [u8; 6] {
+    let freq = (freq_khz as u16).to_be_bytes();
+    let sideband = if mode == Mode::Usb { 0x80 } else { 0x40 };
+    let antcap = if freq_khz >= AM_SW_MIN_KHZ { 1 } else { 0 };
+    [CMD_SSB_TUNE_FREQ, sideband, freq[0], freq[1], 0, antcap]
+}
+
+fn ssb_mode_value(config: RxConfig) -> u16 {
+    let bandwidth = config.bandwidth.min(5);
+    let cutoff = if bandwidth == 0 { 0 } else { 1 };
+    let avc = u16::from(config.agc != 0) << 12;
+    let soft_mute = 1 << 13;
+    let dsp_afc_disabled = 1 << 15;
+    dsp_afc_disabled | soft_mute | avc | ((cutoff as u16) << 4) | u16::from(bandwidth)
+}
+
+fn ssb_agc_override_command(config: RxConfig) -> [u8; 3] {
+    let enabled = config.agc != 0;
+    [
+        CMD_SSB_AGC_OVERRIDE,
+        u8::from(!enabled),
+        if enabled { 0 } else { config.attenuation },
+    ]
+}
+
+fn parse_ssb_frequency(response: &[u8]) -> u32 {
+    u32::from(u16::from_be_bytes([response[1], response[2]]))
+}
+
+fn parse_ssb_rsq(response: &[u8]) -> SignalQuality {
+    SignalQuality {
+        rssi: response[3],
+        snr: response[4],
+        stereo: false,
     }
 }
 
@@ -1049,10 +1264,18 @@ fn state_snapshot(state: &SharedState) -> Option<RadioState> {
 }
 
 fn remember_band(state: &mut RadioState) {
+    let bfo_hz = if state.mode.is_ssb() {
+        state.bfo_hz
+    } else {
+        state.band_memory[usize::from(state.band)]
+            .map(|memory| memory.bfo_hz)
+            .unwrap_or(state.bfo_hz)
+    };
     state.band_memory[usize::from(state.band)] = Some(BandMemory {
         freq_khz: state.freq_khz,
         step_khz: state.step_khz,
         mode: state.mode,
+        bfo_hz,
     });
 }
 
@@ -1093,6 +1316,57 @@ mod tests {
         assert_eq!(fm_seek_command(-1), [0x21, 0x04]);
         assert_eq!(am_seek_command(1, 10_000), [0x41, 0x0c, 0, 0, 0, 1]);
         assert_eq!(am_seek_command(-1, 1_000), [0x41, 0x04, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn ssb_tune_uses_sideband_and_khz_frequency() {
+        assert_eq!(
+            ssb_tune_command(Mode::Lsb, 1_000),
+            [0x40, 0x40, 0x03, 0xe8, 0, 0]
+        );
+        assert_eq!(
+            ssb_tune_command(Mode::Usb, 10_000),
+            [0x40, 0x80, 0x27, 0x10, 0, 1]
+        );
+        assert_eq!(parse_ssb_frequency(&[0, 0x03, 0xe8]), 1_000);
+    }
+
+    #[test]
+    fn ssb_mode_encodes_bandwidth_avc_and_cutoff() {
+        let config = RxConfig {
+            bandwidth: 2,
+            agc: 1,
+            attenuation: 0,
+            softmute: 0,
+        };
+        assert_eq!(ssb_mode_value(config), 0xa012);
+        assert_eq!(
+            ssb_mode_value(RxConfig {
+                bandwidth: 0,
+                ..config
+            }),
+            0xa000
+        );
+        assert_eq!(
+            ssb_agc_override_command(RxConfig {
+                agc: 0,
+                attenuation: 12,
+                ..config
+            }),
+            [0x48, 1, 12]
+        );
+    }
+
+    #[test]
+    fn ssb_rsq_uses_rssi_and_snr_without_stereo() {
+        assert_eq!(
+            parse_ssb_rsq(&[0, 1, 0, 42, 26, 0, 0]),
+            SignalQuality {
+                rssi: 42,
+                snr: 26,
+                stereo: false,
+            }
+        );
     }
 
     #[test]
@@ -1152,6 +1426,119 @@ mod tests {
             set_property_command(PROP_RX_HARD_MUTE, 3),
             [0x12, 0, 0x40, 0x01, 0, 3]
         );
+    }
+
+    #[cfg(feature = "ssb-patch")]
+    #[test]
+    fn patch_revision_guards_accept_real_si4732_a10_response() {
+        let library = [0x80, 0x20, 0x31, 0x30, 0x02, 0x00, 0x41, 0x0b];
+        let normal_get_rev = [0x80, 0x20, 0x31, 0x30, 0, 0, 0x36, 0x30, 0x41];
+        assert!(compatible_library(&library[1..]));
+        assert!(!compatible_patch_id(&normal_get_rev[1..]));
+
+        let mut patched_get_rev = normal_get_rev;
+        patched_get_rev[4] = 0x9d;
+        patched_get_rev[5] = 0x29;
+        assert!(compatible_patch_id(&patched_get_rev[1..]));
+        assert!(!compatible_library(&[0x20, b'1', b'0', 0, 0, b'A', 0x11]));
+    }
+
+    #[cfg(feature = "ssb-patch")]
+    #[derive(Default)]
+    struct PatchBus {
+        writes: Vec<Vec<u8>>,
+        speeds: Vec<bool>,
+        fail_after: Option<usize>,
+        error_next: bool,
+        library_ok: bool,
+    }
+
+    #[cfg(feature = "ssb-patch")]
+    impl I2cBus for PatchBus {
+        type Error = &'static str;
+
+        fn write(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+            self.writes.push(bytes.to_vec());
+            if self.fail_after == Some(self.writes.len()) {
+                self.error_next = true;
+            }
+            Ok(())
+        }
+
+        fn read(&mut self, buffer: &mut [u8]) -> Result<(), Self::Error> {
+            buffer.fill(0);
+            if self.library_ok && buffer.len() > 1 {
+                buffer[1..].copy_from_slice(&[0x20, 0x31, 0x30, 0x02, 0x00, 0x41, 0x0b]);
+            }
+            buffer[0] = if self.error_next {
+                self.error_next = false;
+                0xc0
+            } else {
+                0x80
+            };
+            Ok(())
+        }
+
+        fn set_patch_speed(&mut self, fast: bool) -> Result<(), Self::Error> {
+            self.speeds.push(fast);
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "ssb-patch")]
+    fn patch_radio(bus: PatchBus) -> Si4732<PatchBus, MockReset, MockInterrupt> {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(RadioState {
+            power: false,
+            ..RadioState::default()
+        }));
+        Si4732::new(
+            bus,
+            MockReset,
+            MockInterrupt,
+            state,
+            std::sync::Arc::new(Default::default()),
+        )
+    }
+
+    #[cfg(feature = "ssb-patch")]
+    #[test]
+    fn caps_start_optimistic_and_clear_after_failed_patch_load() {
+        let mut radio = patch_radio(PatchBus {
+            library_ok: true,
+            fail_after: Some(3),
+            ..PatchBus::default()
+        });
+        assert!(radio.state.lock().unwrap().ssb_available);
+
+        let mut snapshot = radio.state.lock().unwrap().clone();
+        snapshot.band = 18;
+        snapshot.mode = Mode::Lsb;
+        snapshot.freq_khz = 1_800;
+
+        let _ = radio.initialize(&snapshot);
+        assert!(!radio.state.lock().unwrap().ssb_available);
+        assert_eq!(radio.state.lock().unwrap().mode, Mode::Am);
+    }
+
+    #[cfg(feature = "ssb-patch")]
+    #[test]
+    fn patch_streams_exact_eight_byte_chunks() {
+        let patch = [0x15, 1, 2, 3, 4, 5, 6, 7, 0x16, 8, 9, 10, 11, 12, 13, 14];
+        let mut radio = patch_radio(PatchBus::default());
+        radio.stream_patch(&patch).unwrap();
+        assert_eq!(radio.bus.writes, [patch[..8].to_vec(), patch[8..].to_vec()]);
+    }
+
+    #[cfg(feature = "ssb-patch")]
+    #[test]
+    fn patch_err_is_checked_and_normal_speed_is_restored() {
+        let mut radio = patch_radio(PatchBus {
+            fail_after: Some(1),
+            ..PatchBus::default()
+        });
+        assert!(matches!(radio.load_patch(), Err(Error::Chip)));
+        assert_eq!(radio.bus.writes.len(), 1);
+        assert_eq!(radio.bus.speeds, [true, false]);
     }
 
     fn ps_group(segment: u8, version_b: bool, text: [u8; 2], errors: u8) -> [u8; 15] {

@@ -8,7 +8,9 @@ use std::{
 
 pub const BAND_FM: u8 = 0;
 pub const VOLUME_MAX: u8 = 100;
-pub const SSB_ENABLED: bool = false;
+pub const SSB_ENABLED: bool = cfg!(feature = "ssb-patch");
+pub const SSB_BFO_MIN_HZ: i16 = -16_383;
+pub const SSB_BFO_MAX_HZ: i16 = 16_383;
 pub const BAND_COUNT: usize = 28;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,6 +297,7 @@ pub struct BandMemory {
     pub freq_khz: u32,
     pub step_khz: u16,
     pub mode: Mode,
+    pub bfo_hz: i16,
 }
 
 impl BandMemory {
@@ -303,6 +306,7 @@ impl BandMemory {
             freq_khz: default_frequency(band),
             step_khz: band_definition(band).default_step_khz,
             mode: effective_default_mode(band),
+            bfo_hz: 0,
         }
     }
 
@@ -321,6 +325,7 @@ impl BandMemory {
             freq_khz: snap_frequency(band, self.freq_khz),
             step_khz,
             mode,
+            bfo_hz: self.bfo_hz.clamp(SSB_BFO_MIN_HZ, SSB_BFO_MAX_HZ),
         }
     }
 }
@@ -341,6 +346,9 @@ pub struct RadioState {
     pub muted: bool,
     pub seek: i8,
     pub rx_config: RxConfig,
+    pub bfo_hz: i16,
+    pub ssb_available: bool,
+    pub ssb_failed: bool,
     pub band_memory: [Option<BandMemory>; BAND_COUNT],
 }
 
@@ -362,6 +370,9 @@ impl Default for RadioState {
             muted: false,
             seek: 0,
             rx_config: RxConfig::default(),
+            bfo_hz: 0,
+            ssb_available: SSB_ENABLED,
+            ssb_failed: false,
             band_memory: [None; BAND_COUNT],
         }
     }
@@ -377,6 +388,7 @@ impl RadioState {
         self.freq_khz = saved.freq_khz;
         self.step_khz = saved.step_khz;
         self.mode = saved.mode;
+        self.bfo_hz = saved.bfo_hz;
         self.band_memory[usize::from(self.band)] = Some(saved);
     }
 }
@@ -396,6 +408,7 @@ pub enum Cmd {
     SetMute(bool),
     SetSeek(i8),
     SetRxConfig(RxConfig),
+    SetBfo(i16),
     #[cfg_attr(feature = "stub-radio", allow(dead_code))]
     RadioInt,
 }
@@ -579,6 +592,7 @@ mod tests {
             freq_khz: 14_200,
             step_khz: 1,
             mode: Mode::Usb,
+            bfo_hz: 0,
         }
         .sanitized_for(22);
         assert_eq!(
@@ -587,6 +601,7 @@ mod tests {
                 freq_khz: 14_200,
                 step_khz: 1,
                 mode: Mode::Am,
+                bfo_hz: 0,
             }
         );
     }
