@@ -165,12 +165,10 @@ mod device {
     use esp_idf_svc::{
         hal::gpio::{AnyIOPin, Input, PinDriver, Pull},
         sys::{
-            configTICK_RATE_HZ, esp, esp_pm_lock_acquire, esp_pm_lock_create, esp_pm_lock_handle_t,
-            esp_pm_lock_release, esp_pm_lock_type_t_ESP_PM_NO_LIGHT_SLEEP, esp_timer_get_time,
-            gpio_get_level, gpio_hold_dis, gpio_install_isr_service, gpio_intr_disable,
-            gpio_intr_enable, gpio_isr_handler_add, tskTaskControlBlock, ulTaskGenericNotifyTake,
-            vPortYieldFromISR, vTaskDelay, vTaskGenericNotifyGiveFromISR,
-            xTaskGetCurrentTaskHandle, EspError,
+            configTICK_RATE_HZ, esp, esp_timer_get_time, gpio_get_level, gpio_hold_dis,
+            gpio_install_isr_service, gpio_intr_disable, gpio_intr_enable, gpio_isr_handler_add,
+            tskTaskControlBlock, ulTaskGenericNotifyTake, vPortYieldFromISR, vTaskDelay,
+            vTaskGenericNotifyGiveFromISR, xTaskGetCurrentTaskHandle, EspError,
         },
     };
 
@@ -191,7 +189,6 @@ mod device {
         // Boxes keep the raw pointers passed to the GPIO ISR stable.
         #[allow(clippy::vec_box)]
         _isr_contexts: Vec<Box<IsrContext>>,
-        no_light_sleep: esp_pm_lock_handle_t,
         armed: bool,
     }
 
@@ -226,20 +223,10 @@ mod device {
             }
 
             let state = InputState::new(read_levels(), now_us());
-            let mut no_light_sleep = std::ptr::null_mut();
-            esp!(unsafe {
-                esp_pm_lock_create(
-                    esp_pm_lock_type_t_ESP_PM_NO_LIGHT_SLEEP,
-                    0,
-                    b"input\0".as_ptr().cast(),
-                    &mut no_light_sleep,
-                )
-            })?;
             let mut device = Self {
                 state,
                 _pins: pins,
                 _isr_contexts: isr_contexts,
-                no_light_sleep,
                 armed: false,
             };
             device.arm()?;
@@ -258,9 +245,7 @@ mod device {
             let current_us = now_us();
             match self.state.schedule(current_us) {
                 Schedule::Fast => unsafe {
-                    esp!(esp_pm_lock_acquire(self.no_light_sleep))?;
                     vTaskDelay(1);
-                    esp!(esp_pm_lock_release(self.no_light_sleep))?;
                 },
                 Schedule::Idle(deadline) => unsafe {
                     ulTaskGenericNotifyTake(0, 1, timeout_ticks(deadline));

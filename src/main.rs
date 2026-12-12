@@ -26,13 +26,7 @@ use esp_idf_svc::{
 use input::{ButtonId, ButtonKind, InputEvent};
 use pinout::{AUDIO_SEL, AUDIO_SEL_HEADPHONE_ACTIVE_LEVEL};
 use settings::Settings;
-use state::{Cmd, CmdSender, RadioState, StateEvents};
-
-fn send_command(commands: &CmdSender, cmd: Cmd) {
-    if let Err(err) = commands.send(cmd) {
-        log::error!("failed to queue radio command: {err}");
-    }
-}
+use state::{Cmd, RadioState, StateEvents};
 
 fn set_audio_sel(audio_sel: &mut PinDriver<'_, Output>, headphones: bool) -> Result<(), EspError> {
     esp!(unsafe { gpio_hold_dis(AUDIO_SEL as _) })?;
@@ -129,19 +123,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         log::set_max_level(log::LevelFilter::Warn);
     }
     loop {
-        let events = inputs.next_events().inspect_err(|err| {
-            log::error!("input processing failed: {err}");
-        })?;
-        for event in events {
+        for event in inputs.next_events()? {
             // The future menu/display consumer replaces this single dispatch point.
             match event {
                 InputEvent::Headphones(detected) => {
                     headphones = detected;
                     set_audio_sel(&mut audio_sel, headphones)?;
-                    send_command(&command_sender, Cmd::SetHeadphonesDetected(headphones));
+                    command_sender.send(Cmd::SetHeadphonesDetected(headphones))?;
                 }
                 InputEvent::Encoder(steps) => {
-                    send_command(&command_sender, Cmd::AdjustVolume(steps));
+                    command_sender.send(Cmd::AdjustVolume(steps))?;
                 }
                 InputEvent::Button {
                     id: ButtonId::Sw2,
@@ -149,7 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     // TEMP: toggle BLE with BOOT until the menu is implemented.
                     let enabled = !settings.lock().unwrap().ble_enabled;
-                    send_command(&command_sender, Cmd::SetBle(enabled));
+                    command_sender.send(Cmd::SetBle(enabled))?;
                 }
                 InputEvent::Button { id, kind } => {
                     log::debug!("unimplemented button {id:?}: {kind:?}");
