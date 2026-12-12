@@ -165,16 +165,18 @@ mod device {
     use esp_idf_svc::{
         hal::gpio::{AnyIOPin, Input, PinDriver, Pull},
         sys::{
-            configTICK_RATE_HZ, esp, esp_timer_get_time, gpio_get_level, gpio_hold_dis,
-            gpio_install_isr_service, gpio_intr_disable, gpio_intr_enable, gpio_isr_handler_add,
-            tskTaskControlBlock, ulTaskGenericNotifyTake, vPortYieldFromISR, vTaskDelay,
-            vTaskGenericNotifyGiveFromISR, xTaskGetCurrentTaskHandle, EspError,
+            configTICK_RATE_HZ, esp, esp_pm_lock_acquire, esp_pm_lock_create, esp_pm_lock_handle_t,
+            esp_pm_lock_release, esp_pm_lock_type_t_ESP_PM_NO_LIGHT_SLEEP, esp_timer_get_time,
+            gpio_get_level, gpio_hold_dis, gpio_install_isr_service, gpio_intr_disable,
+            gpio_intr_enable, gpio_isr_handler_add, tskTaskControlBlock, ulTaskGenericNotifyTake,
+            vPortYieldFromISR, vTaskDelay, vTaskGenericNotifyGiveFromISR,
+            xTaskGetCurrentTaskHandle, EspError,
         },
     };
 
     use super::{InputEvent, InputState, Schedule};
     use crate::{
-        pinout::{InputPull, INPUT_PINS},
+        pinout::{InputPull, ENCODER_PINA, ENCODER_PINB, INPUT_PINS},
         power,
     };
 
@@ -189,6 +191,7 @@ mod device {
         // Boxes keep the raw pointers passed to the GPIO ISR stable.
         #[allow(clippy::vec_box)]
         _isr_contexts: Vec<Box<IsrContext>>,
+        no_light_sleep: esp_pm_lock_handle_t,
         armed: bool,
     }
 
@@ -223,10 +226,20 @@ mod device {
             }
 
             let state = InputState::new(read_levels(), now_us());
+            let mut no_light_sleep = std::ptr::null_mut();
+            esp!(unsafe {
+                esp_pm_lock_create(
+                    esp_pm_lock_type_t_ESP_PM_NO_LIGHT_SLEEP,
+                    0,
+                    b"input\0".as_ptr().cast(),
+                    &mut no_light_sleep,
+                )
+            })?;
             let mut device = Self {
                 state,
                 _pins: pins,
                 _isr_contexts: isr_contexts,
+                no_light_sleep,
                 armed: false,
             };
             device.arm()?;
@@ -245,7 +258,9 @@ mod device {
             let current_us = now_us();
             match self.state.schedule(current_us) {
                 Schedule::Fast => unsafe {
+                    esp!(esp_pm_lock_acquire(self.no_light_sleep))?;
                     vTaskDelay(1);
+                    esp!(esp_pm_lock_release(self.no_light_sleep))?;
                 },
                 Schedule::Idle(deadline) => unsafe {
                     ulTaskGenericNotifyTake(0, 1, timeout_ticks(deadline));
@@ -277,10 +292,10 @@ mod device {
                 return Ok(());
             }
             for config in INPUT_PINS {
-                esp!(unsafe { gpio_intr_disable(config.pin as _) })?;
-            }
-            for config in INPUT_PINS {
-                power::disarm_gpio_wakeup(config.pin)?;
+                if !matches!(config.pin, ENCODER_PINA | ENCODER_PINB) {
+                    esp!(unsafe { gpio_intr_disable(config.pin as _) })?;
+                    power::disarm_gpio_wakeup(config.pin)?;
+                }
             }
             for config in INPUT_PINS {
                 if config.pin <= 5 {
@@ -297,6 +312,13 @@ mod device {
         let context = unsafe { &*argument.cast::<IsrContext>() };
         unsafe {
             gpio_intr_disable(context.pin as _);
+            if matches!(context.pin, ENCODER_PINA | ENCODER_PINB) {
+                for pin in [ENCODER_PINA, ENCODER_PINB] {
+                    let raw_high = gpio_get_level(pin as _) != 0;
+                    let _ = power::arm_gpio_wakeup(pin, !raw_high);
+                }
+                gpio_intr_enable(context.pin as _);
+            }
             let mut higher_priority_task_woken = 0;
             vTaskGenericNotifyGiveFromISR(context.task, 0, &mut higher_priority_task_woken);
             if higher_priority_task_woken != 0 {

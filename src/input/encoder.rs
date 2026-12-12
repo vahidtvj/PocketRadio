@@ -23,6 +23,7 @@ impl Encoder {
     }
 
     pub fn update(&mut self, current: u8, now_us: i64) -> i32 {
+        log::info!("encoder update");
         if current != self.previous {
             self.last_change_us = Some(now_us);
         }
