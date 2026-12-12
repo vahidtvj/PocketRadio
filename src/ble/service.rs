@@ -31,6 +31,8 @@ pub const SEEK_UUID: BleUuid = uuid128!("7a4f000b-2ef3-4f35-9c2d-67f0eb13ab01");
 pub const RX_CONFIG_UUID: BleUuid = uuid128!("7a4f000c-2ef3-4f35-9c2d-67f0eb13ab01");
 pub const CAPS_UUID: BleUuid = uuid128!("7a4f000d-2ef3-4f35-9c2d-67f0eb13ab01");
 pub const BFO_UUID: BleUuid = uuid128!("7a4f000e-2ef3-4f35-9c2d-67f0eb13ab01");
+pub const CHARGING_UUID: BleUuid = uuid128!("7a4f000f-2ef3-4f35-9c2d-67f0eb13ab01");
+pub const BATTERY_UUID: BleUuid = uuid128!("7a4f0010-2ef3-4f35-9c2d-67f0eb13ab01");
 
 const INVALID_LENGTH: u8 = esp_idf_svc::sys::BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN as u8;
 const INVALID_VALUE: u8 = esp_idf_svc::sys::BLE_ATT_ERR_VALUE_NOT_ALLOWED as u8;
@@ -75,6 +77,8 @@ pub struct RadioGatt {
     rx_config: Characteristic,
     caps: Characteristic,
     bfo: Characteristic,
+    battery: Characteristic,
+    charging: Characteristic,
 }
 
 impl RadioGatt {
@@ -107,6 +111,8 @@ impl RadioGatt {
         let rx_config = service.create_characteristic(RX_CONFIG_UUID, read_write_notify);
         let caps = service.create_characteristic(CAPS_UUID, NimbleProperties::READ);
         let bfo = service.create_characteristic(BFO_UUID, read_write_notify);
+        let charging = service.create_characteristic(CHARGING_UUID, read_notify);
+        let battery = service.create_characteristic(BATTERY_UUID, read_notify);
 
         add_descriptors(&freq, b"Frequency", Some(ChrFormat::Uint32));
         add_descriptors(&volume, b"Volume", Some(ChrFormat::Uint8));
@@ -121,6 +127,8 @@ impl RadioGatt {
         add_descriptors(&rx_config, b"RX Config", None);
         add_descriptors(&caps, b"Capabilities", Some(ChrFormat::Uint8));
         add_descriptors(&bfo, b"BFO", None);
+        add_descriptors(&charging, b"Charging", Some(ChrFormat::Uint8));
+        add_descriptors(&battery, b"Battery", Some(ChrFormat::Uint8));
 
         let status_commands = commands.clone();
         status.lock().on_subscribe(move |_, desc, subscription| {
@@ -366,6 +374,8 @@ impl RadioGatt {
             rx_config,
             caps,
             bfo,
+            battery,
+            charging,
         };
         gatt.set_initial(initial);
         gatt
@@ -414,6 +424,12 @@ impl RadioGatt {
         if previous.bfo_hz != current.bfo_hz {
             update(&self.bfo, &current.bfo_hz.to_le_bytes());
         }
+        if previous.battery_percent != current.battery_percent {
+            update(&self.battery, &[current.battery_percent]);
+        }
+        if previous.battery_charging != current.battery_charging {
+            update(&self.charging, &[current.battery_charging as u8]);
+        }
     }
 
     fn set_initial(&self, state: &RadioState) {
@@ -432,6 +448,10 @@ impl RadioGatt {
             .set_value(&rx_config_bytes(state.rx_config));
         self.caps.lock().set_value(&[state.ssb_available as u8]);
         self.bfo.lock().set_value(&state.bfo_hz.to_le_bytes());
+        self.battery.lock().set_value(&[state.battery_percent]);
+        self.charging
+            .lock()
+            .set_value(&[state.battery_charging as u8]);
     }
 }
 

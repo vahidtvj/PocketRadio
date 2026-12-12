@@ -1,3 +1,4 @@
+mod battery;
 mod ble;
 mod display;
 mod input;
@@ -87,6 +88,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(Mutex::new(initial_state));
     let state_events = Arc::new(StateEvents::default());
     let settings = Arc::new(Mutex::new(settings));
+    battery::spawn(
+        peripherals.adc1,
+        peripherals.pins.gpio3,
+        state.clone(),
+        state_events.clone(),
+    )?;
     let (command_sender, command_receiver) = mpsc::channel();
     #[cfg(not(feature = "stub-radio"))]
     let radio_hardware = {

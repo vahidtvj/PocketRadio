@@ -5,6 +5,8 @@ pub const HEADPHONE_DETECT: u8 = 0; // IO0
 pub const HEADPHONE_DETECT_ACTIVE_LEVEL: u8 = 0;
 
 pub const BATTERY_ADC: u8 = 3; // IO3
+pub const BATTERY_ADC_RATIO: f32 = 1.976284585;
+pub const BATTERY_CHARGE_TRIGGER_MV: u32 = 4500;
 pub const MW_SW: u8 = 4; // IO4
 pub const MW_SW_ACTIVE_LEVEL: u8 = 0;
 pub const SCL: u8 = 6; // IO6

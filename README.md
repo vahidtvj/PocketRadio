@@ -260,6 +260,8 @@ and flash while BOOT is held. Release BOOT and reset again to run the new firmwa
   Power on and verify all retained state and audio return.
 - Measure current with a battery or power-only USB supply, including the RST pull-down
   current `Vdd/R` while powered; no application PM locks should be held while idle.
+- Calibrate `BATTERY_ADC_RATIO` in `src/pinout.rs` against a measured battery voltage;
+  the ADC divider ratio varies with resistor tolerances.
 
 ## Checks
 
